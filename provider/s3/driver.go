@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,17 +19,24 @@ import (
 	s3client "github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/smithy-go"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/suhwr/blobkit"
 )
 
 // Driver implements provider.Driver backed by AWS SDK v2, supporting Cloudflare R2,
-// AWS S3, MinIO, Wasabi, and other S3-compatible endpoints.
+// AWS S3, Backblaze B2, MinIO, Wasabi, and other S3-compatible endpoints.
 type Driver struct {
-	cfg           Config
-	client        *s3client.Client
-	presignClient *s3client.PresignClient
-	chunkPool     sync.Pool
+	cfg                   Config
+	client                *s3client.Client
+	presignClient         *s3client.PresignClient
+	chunkPool             sync.Pool
+	versioningUnsupported atomic.Bool
 }
+
+var (
+	_ blobkit.Driver           = (*Driver)(nil)
+	_ blobkit.PermanentDeleter = (*Driver)(nil)
+)
 
 // NewDriver initializes a high-performance S3 driver with persistent connection pooling.
 func NewDriver(cfg Config) (*Driver, error) {
@@ -386,6 +394,298 @@ func (d *Driver) DeleteBatch(ctx context.Context, keys []string) ([]string, erro
 			}
 			return deletedKeys, d.wrapError("delete_batch", "", fmt.Errorf("partial deletion failure (%d errors): %s", len(resp.Errors), strings.Join(errMsgs, "; ")))
 		}
+	}
+
+	return deletedKeys, nil
+}
+
+func isVersioningListFallback(err error) (notImplemented bool, accessDenied bool) {
+	if err == nil {
+		return false, false
+	}
+	var apiErr smithy.APIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.ErrorCode() {
+		case "NotImplemented", "MethodNotAllowed", "UnsupportedOperation":
+			return true, false
+		case "AccessDenied", "403":
+			return false, true
+		}
+	}
+	var respErr *smithyhttp.ResponseError
+	if errors.As(err, &respErr) && respErr.Response != nil {
+		switch respErr.HTTPStatusCode() {
+		case http.StatusNotImplemented, http.StatusMethodNotAllowed:
+			return true, false
+		case http.StatusForbidden:
+			return false, true
+		}
+	}
+	return false, false
+}
+
+// listExactKeyVersions lists all object versions and delete markers matching key exactly.
+// If the S3-compatible backend does not support ListObjectVersions (e.g. Cloudflare R2 returning 501),
+// versioningUnsupported is cached and supported=false is returned so callers fall back cleanly.
+func (d *Driver) listExactKeyVersions(ctx context.Context, key string) ([]types.ObjectIdentifier, bool, error) {
+	if d.versioningUnsupported.Load() {
+		return nil, false, nil
+	}
+
+	var objs []types.ObjectIdentifier
+	var keyMarker, versionIDMarker *string
+
+	for {
+		resp, err := d.client.ListObjectVersions(ctx, &s3client.ListObjectVersionsInput{
+			Bucket:          aws.String(d.cfg.Bucket),
+			Prefix:          aws.String(key),
+			KeyMarker:       keyMarker,
+			VersionIdMarker: versionIDMarker,
+		})
+		if err != nil {
+			notImpl, denied := isVersioningListFallback(err)
+			if notImpl {
+				d.versioningUnsupported.Store(true)
+				return nil, false, nil
+			}
+			if denied {
+				return nil, false, nil
+			}
+			return nil, true, err
+		}
+
+		for _, v := range resp.Versions {
+			if aws.ToString(v.Key) != key {
+				continue
+			}
+			oid := types.ObjectIdentifier{Key: aws.String(key)}
+			if v.VersionId != nil && *v.VersionId != "" && *v.VersionId != "null" {
+				oid.VersionId = v.VersionId
+			}
+			objs = append(objs, oid)
+		}
+
+		for _, dm := range resp.DeleteMarkers {
+			if aws.ToString(dm.Key) != key {
+				continue
+			}
+			oid := types.ObjectIdentifier{Key: aws.String(key)}
+			if dm.VersionId != nil && *dm.VersionId != "" && *dm.VersionId != "null" {
+				oid.VersionId = dm.VersionId
+			}
+			objs = append(objs, oid)
+		}
+
+		if resp.IsTruncated == nil || !*resp.IsTruncated {
+			break
+		}
+		if resp.NextKeyMarker != nil && *resp.NextKeyMarker > key {
+			break
+		}
+		keyMarker = resp.NextKeyMarker
+		versionIDMarker = resp.NextVersionIdMarker
+	}
+
+	return objs, true, nil
+}
+
+// PermanentDelete removes an object along with all historical versions and delete markers on
+// versioned S3-compatible buckets (such as Backblaze B2 or versioned AWS S3/MinIO).
+// On non-versioned endpoints that do not implement ListObjectVersions (e.g. Cloudflare R2),
+// it automatically caches that fact and falls back to standard Delete.
+func (d *Driver) PermanentDelete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return d.wrapError("permanent_delete", key, err)
+	}
+	if err := blobkit.ValidateKey(key); err != nil {
+		return d.wrapError("permanent_delete", key, err)
+	}
+
+	objs, supported, err := d.listExactKeyVersions(ctx, key)
+	if err != nil {
+		return d.wrapError("permanent_delete", key, err)
+	}
+	if !supported {
+		return d.Delete(ctx, key)
+	}
+	if len(objs) == 0 {
+		return nil
+	}
+
+	const batchLimit = 1000
+	for i := 0; i < len(objs); i += batchLimit {
+		end := i + batchLimit
+		if end > len(objs) {
+			end = len(objs)
+		}
+		resp, delErr := d.client.DeleteObjects(ctx, &s3client.DeleteObjectsInput{
+			Bucket: aws.String(d.cfg.Bucket),
+			Delete: &types.Delete{
+				Objects: objs[i:end],
+				Quiet:   aws.Bool(false),
+			},
+		})
+		if delErr != nil {
+			return d.wrapError("permanent_delete", key, delErr)
+		}
+		if len(resp.Errors) > 0 {
+			var errMsgs []string
+			for _, e := range resp.Errors {
+				errMsgs = append(errMsgs, fmt.Sprintf("%s (ver=%s): %s", aws.ToString(e.Key), aws.ToString(e.VersionId), aws.ToString(e.Message)))
+			}
+			return d.wrapError("permanent_delete", key, fmt.Errorf("version purge failure (%d errors): %s", len(resp.Errors), strings.Join(errMsgs, "; ")))
+		}
+	}
+
+	return nil
+}
+
+// PermanentDeleteBatch removes multiple keys along with all historical versions and delete markers.
+// On non-versioned endpoints that do not implement ListObjectVersions, it transparently falls back
+// to DeleteBatch.
+func (d *Driver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, d.wrapError("permanent_delete_batch", "", err)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	uniqueKeys := make([]string, 0, len(keys))
+	seen := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		if err := blobkit.ValidateKey(k); err != nil {
+			return nil, d.wrapError("permanent_delete_batch", k, err)
+		}
+		if _, dup := seen[k]; !dup {
+			seen[k] = struct{}{}
+			uniqueKeys = append(uniqueKeys, k)
+		}
+	}
+
+	if d.versioningUnsupported.Load() {
+		return d.DeleteBatch(ctx, uniqueKeys)
+	}
+
+	type listResult struct {
+		key       string
+		objs      []types.ObjectIdentifier
+		supported bool
+		err       error
+	}
+
+	results := make([]listResult, len(uniqueKeys))
+	concurrency := 16
+	if len(uniqueKeys) < concurrency {
+		concurrency = len(uniqueKeys)
+	}
+
+	idxCh := make(chan int, len(uniqueKeys))
+	for i := range uniqueKeys {
+		idxCh <- i
+	}
+	close(idxCh)
+
+	var wg sync.WaitGroup
+	for w := 0; w < concurrency; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for idx := range idxCh {
+				k := uniqueKeys[idx]
+				objs, supported, err := d.listExactKeyVersions(ctx, k)
+				results[idx] = listResult{
+					key:       k,
+					objs:      objs,
+					supported: supported,
+					err:       err,
+				}
+			}
+		}()
+	}
+	wg.Wait()
+
+	var deletedKeys []string
+	var fallbackKeys []string
+	var versionedOrder []string
+	var versionedObjs []types.ObjectIdentifier
+	expectedCount := make(map[string]int)
+	var errMsgs []string
+
+	for _, r := range results {
+		if r.err != nil {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", r.key, r.err))
+			continue
+		}
+		if !r.supported {
+			fallbackKeys = append(fallbackKeys, r.key)
+			continue
+		}
+		if len(r.objs) == 0 {
+			deletedKeys = append(deletedKeys, r.key)
+			continue
+		}
+		versionedOrder = append(versionedOrder, r.key)
+		expectedCount[r.key] = len(r.objs)
+		versionedObjs = append(versionedObjs, r.objs...)
+	}
+
+	if len(versionedObjs) > 0 {
+		const batchLimit = 1000
+		deletedCount := make(map[string]int, len(versionedOrder))
+		failedKeys := make(map[string]bool)
+
+		for i := 0; i < len(versionedObjs); i += batchLimit {
+			end := i + batchLimit
+			if end > len(versionedObjs) {
+				end = len(versionedObjs)
+			}
+			chunk := versionedObjs[i:end]
+
+			resp, delErr := d.client.DeleteObjects(ctx, &s3client.DeleteObjectsInput{
+				Bucket: aws.String(d.cfg.Bucket),
+				Delete: &types.Delete{
+					Objects: chunk,
+					Quiet:   aws.Bool(false),
+				},
+			})
+			if delErr != nil {
+				for _, oid := range chunk {
+					failedKeys[aws.ToString(oid.Key)] = true
+				}
+				errMsgs = append(errMsgs, delErr.Error())
+				continue
+			}
+
+			for _, dObj := range resp.Deleted {
+				if dObj.Key != nil {
+					deletedCount[*dObj.Key]++
+				}
+			}
+			for _, e := range resp.Errors {
+				k := aws.ToString(e.Key)
+				failedKeys[k] = true
+				errMsgs = append(errMsgs, fmt.Sprintf("%s (ver=%s): %s", k, aws.ToString(e.VersionId), aws.ToString(e.Message)))
+			}
+		}
+
+		for _, k := range versionedOrder {
+			if !failedKeys[k] && deletedCount[k] >= expectedCount[k] {
+				deletedKeys = append(deletedKeys, k)
+			}
+		}
+	}
+
+	if len(fallbackKeys) > 0 {
+		fbDeleted, fbErr := d.DeleteBatch(ctx, fallbackKeys)
+		deletedKeys = append(deletedKeys, fbDeleted...)
+		if fbErr != nil {
+			errMsgs = append(errMsgs, fbErr.Error())
+		}
+	}
+
+	if len(errMsgs) > 0 {
+		return deletedKeys, d.wrapError("permanent_delete_batch", "", fmt.Errorf("partial permanent deletion failure (%d errors): %s", len(errMsgs), strings.Join(errMsgs, "; ")))
 	}
 
 	return deletedKeys, nil

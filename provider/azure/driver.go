@@ -539,6 +539,198 @@ func (d *Driver) DeleteBatch(ctx context.Context, keys []string) ([]string, erro
 	return deleted, nil
 }
 
+var _ blobkit.PermanentDeleter = (*Driver)(nil)
+
+// PermanentDelete removes a blob along with all snapshots and historical versions in Azure Blob Storage.
+func (d *Driver) PermanentDelete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+	if err := validateKey(key); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+
+	// 1. Delete base blob and any attached snapshots
+	urlStr := d.blobURL(key)
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, urlStr, nil)
+	if err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+	req.Header.Set("x-ms-delete-snapshots", "include")
+	if err := d.authorize(req); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+
+	resp, err := d.httpClient.Do(req)
+	if err != nil {
+		return wrapHTTPError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+	}
+	bodyBytes := readErrorBody(resp.Body)
+	resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+		return wrapHTTPError("permanent_delete", key, d.cfg.Name, resp.StatusCode, bodyBytes, nil)
+	}
+
+	// 2. Discover and purge any remaining historical blob versions or snapshots
+	var marker string
+	for {
+		params := url.Values{}
+		params.Set("restype", "container")
+		params.Set("comp", "list")
+		params.Set("prefix", key)
+		params.Set("include", "versions,snapshots")
+		if marker != "" {
+			params.Set("marker", marker)
+		}
+
+		listURL := fmt.Sprintf("%s/%s?%s", d.cfg.EndpointURL(), d.cfg.Container, params.Encode())
+		listReq, err := http.NewRequestWithContext(ctx, http.MethodGet, listURL, nil)
+		if err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+		if err := d.authorize(listReq); err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+
+		listResp, err := d.httpClient.Do(listReq)
+		if err != nil {
+			return wrapHTTPError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+		}
+		listBody := readErrorBody(listResp.Body)
+		listResp.Body.Close()
+
+		// Gracefully return if container listing or versions include is not permitted/supported
+		if listResp.StatusCode == http.StatusForbidden || listResp.StatusCode == http.StatusBadRequest || listResp.StatusCode == http.StatusNotImplemented {
+			break
+		}
+		if listResp.StatusCode != http.StatusOK {
+			return wrapHTTPError("permanent_delete", key, d.cfg.Name, listResp.StatusCode, listBody, nil)
+		}
+
+		type versionedListResponse struct {
+			NextMarker string `xml:"NextMarker"`
+			Blobs      struct {
+				Blob []struct {
+					Name      string `xml:"Name"`
+					VersionID string `xml:"VersionId"`
+					Snapshot  string `xml:"Snapshot"`
+				} `xml:"Blob"`
+			} `xml:"Blobs"`
+		}
+
+		var lr versionedListResponse
+		if err := xml.Unmarshal(listBody, &lr); err != nil {
+			break
+		}
+
+		for _, b := range lr.Blobs.Blob {
+			if b.Name != key {
+				continue
+			}
+			var delURL string
+			if b.VersionID != "" {
+				delURL = fmt.Sprintf("%s?versionid=%s", urlStr, url.QueryEscape(b.VersionID))
+			} else if b.Snapshot != "" {
+				delURL = fmt.Sprintf("%s?snapshot=%s", urlStr, url.QueryEscape(b.Snapshot))
+			} else {
+				continue
+			}
+
+			verReq, err := http.NewRequestWithContext(ctx, http.MethodDelete, delURL, nil)
+			if err != nil {
+				return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+			}
+			if err := d.authorize(verReq); err != nil {
+				return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+			}
+
+			verResp, err := d.httpClient.Do(verReq)
+			if err != nil {
+				return wrapHTTPError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+			}
+			verBody := readErrorBody(verResp.Body)
+			verResp.Body.Close()
+
+			if verResp.StatusCode != http.StatusOK && verResp.StatusCode != http.StatusAccepted && verResp.StatusCode != http.StatusNoContent && verResp.StatusCode != http.StatusNotFound {
+				return wrapHTTPError("permanent_delete", key, d.cfg.Name, verResp.StatusCode, verBody, nil)
+			}
+		}
+
+		if lr.NextMarker == "" {
+			break
+		}
+		marker = lr.NextMarker
+	}
+
+	return nil
+}
+
+// PermanentDeleteBatch removes multiple blobs along with all snapshots and versions concurrently.
+func (d *Driver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, err)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	for _, k := range keys {
+		if err := validateKey(k); err != nil {
+			return nil, blobkit.WrapError("permanent_delete_batch", k, d.cfg.Name, err)
+		}
+	}
+
+	type delResult struct {
+		key string
+		err error
+	}
+
+	concurrency := 16
+	if len(keys) < concurrency {
+		concurrency = len(keys)
+	}
+
+	keyChan := make(chan string, len(keys))
+	for _, k := range keys {
+		keyChan <- k
+	}
+	close(keyChan)
+
+	resChan := make(chan delResult, len(keys))
+	var wg sync.WaitGroup
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range keyChan {
+				err := d.PermanentDelete(ctx, k)
+				resChan <- delResult{key: k, err: err}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(resChan)
+
+	var deleted []string
+	var errMsgs []string
+
+	for res := range resChan {
+		if res.err == nil {
+			deleted = append(deleted, res.key)
+		} else {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", res.key, res.err))
+		}
+	}
+
+	if len(errMsgs) > 0 {
+		return deleted, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, fmt.Errorf("batch permanent delete errors: %s", strings.Join(errMsgs, "; ")))
+	}
+
+	return deleted, nil
+}
+
 // Copy duplicates a blob within Azure Storage via x-ms-copy-source.
 func (d *Driver) Copy(ctx context.Context, srcKey, dstKey string) error {
 	if err := ctx.Err(); err != nil {

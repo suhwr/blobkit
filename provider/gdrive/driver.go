@@ -400,6 +400,153 @@ func (d *Driver) Delete(ctx context.Context, key string) error {
 	return nil
 }
 
+var _ blobkit.PermanentDeleter = (*Driver)(nil)
+
+// PermanentDelete removes all Google Drive files matching key (including trashed copies and duplicates).
+func (d *Driver) PermanentDelete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+	if err := blobkit.ValidateKey(key); err != nil {
+		return err
+	}
+
+	unlock := d.acquireKeyLock(key)
+	defer unlock()
+
+	d.cache.Delete(key)
+
+	var fileIDs []string
+	var pageToken string
+	for {
+		params := url.Values{}
+		q := fmt.Sprintf("'%s' in parents and appProperties has { key='blobkit_key' and value='%s' }",
+			escapeQueryParam(d.cfg.FolderID),
+			escapeQueryParam(key))
+		params.Set("q", q)
+		params.Set("fields", "nextPageToken,files(id)")
+		params.Set("pageSize", "100")
+		if pageToken != "" {
+			params.Set("pageToken", pageToken)
+		}
+		if d.cfg.SupportsAllDrives {
+			params.Set("supportsAllDrives", "true")
+			params.Set("includeItemsFromAllDrives", "true")
+		}
+
+		endpoint := fmt.Sprintf("%s/files?%s", d.cfg.DriveAPIBaseURL, params.Encode())
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+		if err := d.authorizeRequest(ctx, req); err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return wrapHTTPError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+		}
+		bodyBytes := readErrorBody(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			return wrapHTTPError("permanent_delete", key, d.cfg.Name, resp.StatusCode, bodyBytes, nil)
+		}
+
+		type searchResp struct {
+			NextPageToken string `json:"nextPageToken"`
+			Files         []struct {
+				ID string `json:"id"`
+			} `json:"files"`
+		}
+		var sr searchResp
+		if err := json.Unmarshal(bodyBytes, &sr); err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+		for _, f := range sr.Files {
+			if f.ID != "" {
+				fileIDs = append(fileIDs, f.ID)
+			}
+		}
+		if sr.NextPageToken == "" {
+			break
+		}
+		pageToken = sr.NextPageToken
+	}
+
+	for _, id := range fileIDs {
+		if err := d.deleteFileByID(ctx, id); err != nil {
+			return wrapHTTPError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+		}
+	}
+
+	return nil
+}
+
+// PermanentDeleteBatch removes multiple keys (including trashed copies and duplicates) concurrently.
+func (d *Driver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, err)
+	}
+	for _, k := range keys {
+		if err := blobkit.ValidateKey(k); err != nil {
+			return nil, err
+		}
+	}
+
+	type deleteResult struct {
+		key string
+		err error
+	}
+
+	concurrency := 10
+	if len(keys) < concurrency {
+		concurrency = len(keys)
+	}
+
+	keyCh := make(chan string, len(keys))
+	for _, k := range keys {
+		keyCh <- k
+	}
+	close(keyCh)
+
+	resCh := make(chan deleteResult, len(keys))
+	var wg sync.WaitGroup
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range keyCh {
+				err := d.PermanentDelete(ctx, k)
+				resCh <- deleteResult{key: k, err: err}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(resCh)
+
+	var deleted []string
+	var errMsgs []string
+	for res := range resCh {
+		if res.err == nil {
+			deleted = append(deleted, res.key)
+		} else {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", res.key, res.err))
+		}
+	}
+
+	if len(errMsgs) > 0 {
+		return deleted, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, fmt.Errorf("batch permanent delete errors: %s", strings.Join(errMsgs, "; ")))
+	}
+
+	return deleted, nil
+}
+
 func (d *Driver) deleteFileByID(ctx context.Context, fileID string) error {
 	params := url.Values{}
 	if d.cfg.SupportsAllDrives {

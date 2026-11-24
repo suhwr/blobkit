@@ -183,3 +183,22 @@ type Driver interface {
 	// Close gracefully terminates open connections and worker pools.
 	Close() error
 }
+
+// PermanentDeleter is an optional interface implemented by storage drivers whose backends
+// may retain historical object versions, delete markers, snapshots, or trashed copies
+// after a standard Delete (e.g. versioned S3/Backblaze B2 buckets, GCS object versioning,
+// Azure Blob versions/snapshots, or Google Drive trash/duplicates).
+//
+// When implemented by a driver, Client deletion and lifecycle purge operations invoke
+// PermanentDelete / PermanentDeleteBatch so expired or deleted objects do not linger
+// in physical storage.
+type PermanentDeleter interface {
+	// PermanentDelete removes the object along with all backend versions, delete markers,
+	// snapshots, or trashed copies for key. Must be idempotent when the key does not exist.
+	PermanentDelete(ctx context.Context, key string) error
+
+	// PermanentDeleteBatch removes multiple keys along with all backend versions, delete
+	// markers, snapshots, or trashed copies. Must return successfully purged keys alongside
+	// any partial failure error.
+	PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error)
+}

@@ -18,8 +18,11 @@ import (
 	"github.com/suhwr/blobkit"
 )
 
-// Ensure Driver implements blobkit.Driver at compile time.
-var _ blobkit.Driver = (*Driver)(nil)
+// Ensure Driver implements blobkit.Driver and blobkit.PermanentDeleter at compile time.
+var (
+	_ blobkit.Driver           = (*Driver)(nil)
+	_ blobkit.PermanentDeleter = (*Driver)(nil)
+)
 
 // Driver implements the blobkit.Driver interface for Google Cloud Storage using standard JSON APIs.
 type Driver struct {
@@ -503,6 +506,186 @@ func (d *Driver) DeleteBatch(ctx context.Context, keys []string) ([]string, erro
 
 	if len(errMsgs) > 0 {
 		return deleted, blobkit.WrapError("delete_batch", "", d.cfg.Name, fmt.Errorf("errors during batch delete: %s", strings.Join(errMsgs, "; ")))
+	}
+
+	return deleted, nil
+}
+
+// PermanentDelete removes an object and all historical object generations on versioned GCS buckets.
+func (d *Driver) PermanentDelete(ctx context.Context, key string) error {
+	if err := ctx.Err(); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+	if err := validateKey(key); err != nil {
+		return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+	}
+
+	var generations []string
+	var pageToken string
+	listSupported := true
+
+	for {
+		query := make(url.Values)
+		query.Set("prefix", key)
+		query.Set("versions", "true")
+		if pageToken != "" {
+			query.Set("pageToken", pageToken)
+		}
+
+		endpoint := fmt.Sprintf("%s/b/%s/o?%s",
+			d.cfg.StorageAPIBaseURL,
+			url.PathEscape(d.cfg.Bucket),
+			query.Encode(),
+		)
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+		if err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+		if err := d.authorizeRequest(ctx, req); err != nil {
+			return err
+		}
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return parseGCSError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+		}
+		bodyBytes := readErrorBody(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusNotImplemented {
+			listSupported = false
+			break
+		}
+		if resp.StatusCode != http.StatusOK {
+			return parseGCSError("permanent_delete", key, d.cfg.Name, resp.StatusCode, bodyBytes, nil)
+		}
+
+		type versionListResp struct {
+			NextPageToken string `json:"nextPageToken"`
+			Items         []struct {
+				Name       string `json:"name"`
+				Generation string `json:"generation"`
+			} `json:"items"`
+		}
+
+		var vr versionListResp
+		if err := json.Unmarshal(bodyBytes, &vr); err != nil {
+			listSupported = false
+			break
+		}
+
+		for _, item := range vr.Items {
+			if item.Name != key {
+				continue
+			}
+			generations = append(generations, item.Generation)
+		}
+
+		if vr.NextPageToken == "" {
+			break
+		}
+		pageToken = vr.NextPageToken
+	}
+
+	if !listSupported {
+		return d.Delete(ctx, key)
+	}
+	if len(generations) == 0 {
+		return d.Delete(ctx, key)
+	}
+
+	for _, gen := range generations {
+		endpoint := fmt.Sprintf("%s/b/%s/o/%s",
+			d.cfg.StorageAPIBaseURL,
+			url.PathEscape(d.cfg.Bucket),
+			url.PathEscape(key),
+		)
+		if gen != "" {
+			endpoint += "?generation=" + url.QueryEscape(gen)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodDelete, endpoint, nil)
+		if err != nil {
+			return blobkit.WrapError("permanent_delete", key, d.cfg.Name, err)
+		}
+		if err := d.authorizeRequest(ctx, req); err != nil {
+			return err
+		}
+
+		resp, err := d.httpClient.Do(req)
+		if err != nil {
+			return parseGCSError("permanent_delete", key, d.cfg.Name, 0, nil, err)
+		}
+		bodyBytes := readErrorBody(resp.Body)
+		resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
+			return parseGCSError("permanent_delete", key, d.cfg.Name, resp.StatusCode, bodyBytes, nil)
+		}
+	}
+
+	return nil
+}
+
+// PermanentDeleteBatch removes multiple keys along with all historical generations concurrently.
+func (d *Driver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, err)
+	}
+	if len(keys) == 0 {
+		return nil, nil
+	}
+	for _, k := range keys {
+		if err := validateKey(k); err != nil {
+			return nil, blobkit.WrapError("permanent_delete_batch", k, d.cfg.Name, err)
+		}
+	}
+
+	type delResult struct {
+		key string
+		err error
+	}
+
+	concurrency := 16
+	if len(keys) < concurrency {
+		concurrency = len(keys)
+	}
+
+	keyChan := make(chan string, len(keys))
+	for _, k := range keys {
+		keyChan <- k
+	}
+	close(keyChan)
+
+	resChan := make(chan delResult, len(keys))
+	var wg sync.WaitGroup
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for k := range keyChan {
+				err := d.PermanentDelete(ctx, k)
+				resChan <- delResult{key: k, err: err}
+			}
+		}()
+	}
+
+	wg.Wait()
+	close(resChan)
+
+	var deleted []string
+	var errMsgs []string
+
+	for res := range resChan {
+		if res.err == nil {
+			deleted = append(deleted, res.key)
+		} else {
+			errMsgs = append(errMsgs, fmt.Sprintf("%s: %v", res.key, res.err))
+		}
+	}
+
+	if len(errMsgs) > 0 {
+		return deleted, blobkit.WrapError("permanent_delete_batch", "", d.cfg.Name, fmt.Errorf("errors during batch permanent delete: %s", strings.Join(errMsgs, "; ")))
 	}
 
 	return deleted, nil

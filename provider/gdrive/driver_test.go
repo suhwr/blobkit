@@ -1327,4 +1327,62 @@ func TestGDrive_Put_StaleCacheRetry(t *testing.T) {
 	}
 }
 
+func TestGDrive_PermanentDelete_IncludesTrashedAndDuplicates(t *testing.T) {
+	var mu sync.Mutex
+	var lastQuery string
+	deletedIDs := make(map[string]bool)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/drive/v3/files" {
+			mu.Lock()
+			lastQuery = r.URL.Query().Get("q")
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"files": []map[string]string{
+					{"id": "file-active-1"},
+					{"id": "file-trashed-2"},
+				},
+			})
+			return
+		}
+		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/drive/v3/files/") {
+			id := strings.TrimPrefix(r.URL.Path, "/drive/v3/files/")
+			mu.Lock()
+			deletedIDs[id] = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	driver, err := gdrive.NewDriver(gdrive.Config{
+		Name:            "gdrive-perm",
+		FolderID:        "folder-root",
+		BearerToken:     "test-token",
+		DriveAPIBaseURL: ts.URL + "/drive/v3",
+		UploadAPIBaseURL: ts.URL + "/upload/drive/v3",
+		HTTPClient:      ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	defer driver.Close()
+
+	if err := driver.PermanentDelete(context.Background(), "developer/uploads/sample.bin"); err != nil {
+		t.Fatalf("PermanentDelete failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Contains(lastQuery, "trashed = false") {
+		t.Fatalf("expected PermanentDelete query to include trashed files, got q=%q", lastQuery)
+	}
+	if !deletedIDs["file-active-1"] || !deletedIDs["file-trashed-2"] {
+		t.Fatalf("expected both active and trashed duplicates deleted, got %+v", deletedIDs)
+	}
+}
+
 

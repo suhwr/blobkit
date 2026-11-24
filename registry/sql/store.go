@@ -258,6 +258,15 @@ func (s *Store) Find(ctx context.Context, filter blobkit.Filter) ([]blobkit.Reco
 		args = append(args, filter.Provider)
 		argIdx++
 	}
+	if len(filter.Providers) > 0 {
+		placeholders := make([]string, len(filter.Providers))
+		for i, p := range filter.Providers {
+			placeholders[i] = s.dialect.Placeholder(argIdx)
+			args = append(args, p)
+			argIdx++
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf("provider IN (%s)", strings.Join(placeholders, ", ")))
+	}
 	if filter.CreatedAfter != nil {
 		whereClauses = append(whereClauses, fmt.Sprintf("created_at >= %s", s.dialect.Placeholder(argIdx)))
 		args = append(args, *filter.CreatedAfter)
@@ -268,10 +277,27 @@ func (s *Store) Find(ctx context.Context, filter blobkit.Filter) ([]blobkit.Reco
 		args = append(args, *filter.CreatedBefore)
 		argIdx++
 	}
+	if filter.UpdatedBefore != nil {
+		whereClauses = append(whereClauses, fmt.Sprintf("updated_at <= %s", s.dialect.Placeholder(argIdx)))
+		args = append(args, *filter.UpdatedBefore)
+		argIdx++
+	}
 	if filter.DeletedBefore != nil {
 		whereClauses = append(whereClauses, fmt.Sprintf("deleted_at <= %s", s.dialect.Placeholder(argIdx)))
 		args = append(args, *filter.DeletedBefore)
 		argIdx++
+	}
+	if filter.ExpiresBefore != nil {
+		whereClauses = append(whereClauses, fmt.Sprintf("expires_at IS NOT NULL AND expires_at <= %s", s.dialect.Placeholder(argIdx)))
+		args = append(args, *filter.ExpiresBefore)
+		argIdx++
+	}
+	if filter.ExcludeLocked {
+		nowUTC := time.Now().UTC()
+		whereClauses = append(whereClauses, fmt.Sprintf("legal_hold = %s AND (retention_until IS NULL OR retention_until <= %s)",
+			s.dialect.Placeholder(argIdx), s.dialect.Placeholder(argIdx+1)))
+		args = append(args, false, nowUTC)
+		argIdx += 2
 	}
 
 	whereSQL := ""
@@ -433,10 +459,36 @@ func (s *Store) HardDelete(ctx context.Context, objectID string) error {
 	return nil
 }
 
-// FindExpired returns committed records whose scheduled ExpiresAt is on or before cutoff.
+// FindExpired returns committed unlocked records whose scheduled ExpiresAt is on or before cutoff.
 func (s *Store) FindExpired(ctx context.Context, before time.Time, limit int) ([]blobkit.Record, error) {
+	return s.FindExpiredByProviders(ctx, before, nil, limit)
+}
+
+// FindExpiredByProviders returns committed unlocked records whose scheduled ExpiresAt is on or before
+// cutoff, optionally scoped to the given provider names.
+func (s *Store) FindExpiredByProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]blobkit.Record, error) {
 	if limit <= 0 {
 		limit = 100
+	}
+
+	whereClauses := []string{
+		fmt.Sprintf("status = %s", s.dialect.Placeholder(1)),
+		"expires_at IS NOT NULL",
+		fmt.Sprintf("expires_at <= %s", s.dialect.Placeholder(2)),
+		fmt.Sprintf("legal_hold = %s", s.dialect.Placeholder(3)),
+		fmt.Sprintf("(retention_until IS NULL OR retention_until <= %s)", s.dialect.Placeholder(4)),
+	}
+	args := []any{string(blobkit.StateCommitted), before, false, before}
+	argIdx := 5
+
+	if len(providers) > 0 {
+		placeholders := make([]string, len(providers))
+		for i, p := range providers {
+			placeholders[i] = s.dialect.Placeholder(argIdx)
+			args = append(args, p)
+			argIdx++
+		}
+		whereClauses = append(whereClauses, fmt.Sprintf("provider IN (%s)", strings.Join(placeholders, ", ")))
 	}
 
 	query := fmt.Sprintf(`SELECT
@@ -445,11 +497,13 @@ func (s *Store) FindExpired(ctx context.Context, before time.Time, limit int) ([
 		visibility, status, metadata, retention_until, expires_at,
 		legal_hold, client_checksum, created_at, updated_at, deleted_at
 	FROM blobkit_records
-	WHERE status = %s AND expires_at IS NOT NULL AND expires_at <= %s
+	WHERE %s
 	ORDER BY expires_at ASC
-	LIMIT %s;`, s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3))
+	LIMIT %s;`, strings.Join(whereClauses, " AND "), s.dialect.Placeholder(argIdx))
 
-	rows, err := s.db.QueryContext(ctx, query, string(blobkit.StateCommitted), before, limit)
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sql find expired: %w", err)
 	}

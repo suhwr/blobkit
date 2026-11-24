@@ -30,9 +30,29 @@ type SweeperConfig struct {
 	// Default is 24 hours.
 	MultipartStaleTTL time.Duration
 
-	// BatchSize bounds the number of records inspected or purged per sweep iteration.
+	// AbortedTTL is the retention period before stale aborted upload records are purged.
+	// Default is 24 hours. Set to a negative duration to disable aborted record cleanup.
+	AbortedTTL time.Duration
+
+	// BatchSize bounds the number of records inspected or purged per batch.
 	// Default is 100.
 	BatchSize int
+
+	// MaxBatches bounds the maximum number of batches drained per lifecycle phase in a single RunOnce.
+	// Default is 50 (up to 5,000 objects per phase with default BatchSize).
+	MaxBatches int
+
+	// Providers optionally restricts sweeping to records belonging to these provider names.
+	// When empty (default), Sweeper automatically scopes to all drivers registered on the client's router
+	// so multi-service deployments sharing one registry do not fail on another service's providers.
+	Providers []string
+
+	// RunOnStart triggers an immediate RunOnce immediately after Start launches the background loop.
+	RunOnStart bool
+
+	// OnSweep is an optional callback invoked after every background sweep iteration in Start,
+	// receiving the SweepResult and any error returned by RunOnce.
+	OnSweep func(res *SweepResult, err error)
 
 	// Locker is an optional distributed locker preventing concurrent sweeper executions
 	// across multi-node or multi-pod deployments.
@@ -44,12 +64,14 @@ type SweepResult struct {
 	ExpiredPurged    int           `json:"expired_purged"`
 	SoftDeletePurged int           `json:"soft_delete_purged"`
 	SessionsAborted  int           `json:"sessions_aborted"`
+	AbortedPurged    int           `json:"aborted_purged"`
 	Duration         time.Duration `json:"duration"`
 	Errors           []error       `json:"errors,omitempty"`
 }
 
 // Sweeper manages background lifecycle reconciliation: purging expired objects,
-// garbage collecting soft-deleted items exceeding retention, and aborting stale multipart sessions.
+// garbage collecting soft-deleted items exceeding retention, aborting stale multipart sessions,
+// and cleaning up stale aborted upload records.
 type Sweeper struct {
 	client  *blobkit.Client
 	cfg     SweeperConfig
@@ -70,8 +92,14 @@ func NewSweeper(client *blobkit.Client, cfg SweeperConfig) (*Sweeper, error) {
 	if cfg.MultipartStaleTTL <= 0 {
 		cfg.MultipartStaleTTL = 24 * time.Hour
 	}
+	if cfg.AbortedTTL == 0 {
+		cfg.AbortedTTL = 24 * time.Hour
+	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 100
+	}
+	if cfg.MaxBatches <= 0 {
+		cfg.MaxBatches = 50
 	}
 
 	return &Sweeper{
@@ -80,7 +108,7 @@ func NewSweeper(client *blobkit.Client, cfg SweeperConfig) (*Sweeper, error) {
 	}, nil
 }
 
-// RunOnce executes a single reconciliation sweep synchronously.
+// RunOnce executes a single reconciliation sweep synchronously, draining backlogs up to MaxBatches per phase.
 func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 	start := time.Now()
 	res := &SweepResult{}
@@ -100,11 +128,34 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 
 	now := time.Now().UTC()
 
-	// 1. Purge expired objects in bulk batches
-	expiredRecords, err := s.client.FindExpiredObjects(ctx, now, s.cfg.BatchSize)
-	if err != nil {
-		res.Errors = append(res.Errors, fmt.Errorf("find expired: %w", err))
-	} else if len(expiredRecords) > 0 {
+	targetProviders := s.cfg.Providers
+	explicitProviders := len(targetProviders) > 0
+	if !explicitProviders {
+		targetProviders = s.client.RegisteredProviders()
+	}
+	var providerSet map[string]struct{}
+	if len(targetProviders) > 0 {
+		providerSet = make(map[string]struct{}, len(targetProviders))
+		for _, p := range targetProviders {
+			providerSet[p] = struct{}{}
+		}
+	}
+
+	// 1. Purge expired objects in bulk batches (drain loop)
+	for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+		if ctx.Err() != nil {
+			res.Errors = append(res.Errors, ctx.Err())
+			break
+		}
+		expiredRecords, err := s.client.FindExpiredObjectsForProviders(ctx, now, targetProviders, s.cfg.BatchSize)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Errorf("find expired: %w", err))
+			break
+		}
+		if len(expiredRecords) == 0 {
+			break
+		}
+
 		var candidateIDs []string
 		for _, rec := range expiredRecords {
 			if rec.LegalHold {
@@ -115,22 +166,37 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 			}
 			candidateIDs = append(candidateIDs, rec.ObjectID)
 		}
-		if len(candidateIDs) > 0 {
-			deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
-			res.ExpiredPurged += len(deleted)
-			if delErr != nil {
-				res.Errors = append(res.Errors, fmt.Errorf("purge expired batch: %w", delErr))
-			}
+		if len(candidateIDs) == 0 {
+			break
+		}
+
+		deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
+		res.ExpiredPurged += len(deleted)
+		if delErr != nil {
+			res.Errors = append(res.Errors, fmt.Errorf("purge expired batch: %w", delErr))
+		}
+		if len(deleted) == 0 || len(expiredRecords) < s.cfg.BatchSize {
+			break
 		}
 	}
 
-	// 2. Purge soft-deleted objects older than SoftDeleteTTL in bulk batches
+	// 2. Purge soft-deleted objects older than SoftDeleteTTL in bulk batches (drain loop)
 	if s.cfg.SoftDeleteTTL > 0 {
 		cutoff := now.Add(-s.cfg.SoftDeleteTTL)
-		softDeleted, err := s.client.FindSoftDeletedObjects(ctx, cutoff, s.cfg.BatchSize)
-		if err != nil {
-			res.Errors = append(res.Errors, fmt.Errorf("find soft deleted: %w", err))
-		} else if len(softDeleted) > 0 {
+		for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+			if ctx.Err() != nil {
+				res.Errors = append(res.Errors, ctx.Err())
+				break
+			}
+			softDeleted, err := s.client.FindSoftDeletedObjectsForProviders(ctx, cutoff, targetProviders, s.cfg.BatchSize)
+			if err != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("find soft deleted: %w", err))
+				break
+			}
+			if len(softDeleted) == 0 {
+				break
+			}
+
 			var candidateIDs []string
 			for _, rec := range softDeleted {
 				if rec.LegalHold {
@@ -141,27 +207,94 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 				}
 				candidateIDs = append(candidateIDs, rec.ObjectID)
 			}
-			if len(candidateIDs) > 0 {
-				deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
-				res.SoftDeletePurged += len(deleted)
-				if delErr != nil {
-					res.Errors = append(res.Errors, fmt.Errorf("purge soft deleted batch: %w", delErr))
-				}
+			if len(candidateIDs) == 0 {
+				break
+			}
+
+			deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
+			res.SoftDeletePurged += len(deleted)
+			if delErr != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("purge soft deleted batch: %w", delErr))
+			}
+			if len(deleted) == 0 || len(softDeleted) < s.cfg.BatchSize {
+				break
 			}
 		}
 	}
 
-	// 3. Abort stale multipart upload sessions
+	// 3. Abort stale multipart upload sessions (drain loop)
 	sessionCutoff := now.Add(-s.cfg.MultipartStaleTTL)
-	staleSessions, err := s.client.FindStaleSessions(ctx, sessionCutoff, s.cfg.BatchSize)
-	if err != nil {
-		res.Errors = append(res.Errors, fmt.Errorf("find stale sessions: %w", err))
-	} else {
+	for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+		if ctx.Err() != nil {
+			res.Errors = append(res.Errors, ctx.Err())
+			break
+		}
+		staleSessions, err := s.client.FindStaleSessions(ctx, sessionCutoff, s.cfg.BatchSize)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Errorf("find stale sessions: %w", err))
+			break
+		}
+		if len(staleSessions) == 0 {
+			break
+		}
+
+		abortedInBatch := 0
 		for _, sess := range staleSessions {
+			if providerSet != nil && sess.Provider != "" {
+				if _, ok := providerSet[sess.Provider]; !ok {
+					continue
+				}
+			}
 			if abortErr := s.client.AbortResumableUpload(ctx, sess.ID); abortErr != nil {
 				res.Errors = append(res.Errors, fmt.Errorf("abort session %s: %w", sess.ID, abortErr))
 			} else {
 				res.SessionsAborted++
+				abortedInBatch++
+			}
+		}
+		if abortedInBatch == 0 || len(staleSessions) < s.cfg.BatchSize {
+			break
+		}
+	}
+
+	// 4. Purge stale aborted upload records (drain loop)
+	if s.cfg.AbortedTTL > 0 {
+		abortedCutoff := now.Add(-s.cfg.AbortedTTL)
+		for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+			if ctx.Err() != nil {
+				res.Errors = append(res.Errors, ctx.Err())
+				break
+			}
+			abortedRecords, err := s.client.FindStaleAbortedObjectsForProviders(ctx, abortedCutoff, targetProviders, !explicitProviders, s.cfg.BatchSize)
+			if err != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("find stale aborted: %w", err))
+				break
+			}
+			if len(abortedRecords) == 0 {
+				break
+			}
+
+			candidateIDs := make([]string, 0, len(abortedRecords))
+			for _, rec := range abortedRecords {
+				if rec.LegalHold {
+					continue
+				}
+				if rec.RetentionUntil != nil && rec.RetentionUntil.After(now) {
+					continue
+				}
+				candidateIDs = append(candidateIDs, rec.ObjectID)
+			}
+			if len(candidateIDs) == 0 {
+				break
+			}
+
+			deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
+			res.AbortedPurged += len(deleted)
+			if delErr != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("purge aborted batch: %w", delErr))
+			}
+			if len(deleted) == 0 || len(abortedRecords) < s.cfg.BatchSize {
+				break
 			}
 		}
 	}
@@ -190,6 +323,17 @@ func (s *Sweeper) Start(ctx context.Context) error {
 			close(s.doneCh)
 		}()
 
+		run := func() {
+			res, err := s.RunOnce(ctx)
+			if s.cfg.OnSweep != nil {
+				s.cfg.OnSweep(res, err)
+			}
+		}
+
+		if s.cfg.RunOnStart {
+			run()
+		}
+
 		ticker := time.NewTicker(s.cfg.Interval)
 		defer ticker.Stop()
 
@@ -200,7 +344,7 @@ func (s *Sweeper) Start(ctx context.Context) error {
 			case <-s.stopCh:
 				return
 			case <-ticker.C:
-				_, _ = s.RunOnce(ctx)
+				run()
 			}
 		}
 	}()

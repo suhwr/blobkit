@@ -92,6 +92,30 @@ func (d *DelegateDriver) DeleteBatch(ctx context.Context, keys []string) ([]stri
 	return d.Driver.DeleteBatch(ctx, keys)
 }
 
+// PermanentDelete delegates to the inner driver's PermanentDeleter if implemented,
+// otherwise falls back to Delete.
+func (d *DelegateDriver) PermanentDelete(ctx context.Context, key string) error {
+	if d.Driver == nil {
+		return ErrProviderUnavailable
+	}
+	if pd, ok := d.Driver.(PermanentDeleter); ok {
+		return pd.PermanentDelete(ctx, key)
+	}
+	return d.Driver.Delete(ctx, key)
+}
+
+// PermanentDeleteBatch delegates to the inner driver's PermanentDeleter if implemented,
+// otherwise falls back to DeleteBatch.
+func (d *DelegateDriver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	if d.Driver == nil {
+		return nil, ErrProviderUnavailable
+	}
+	if pd, ok := d.Driver.(PermanentDeleter); ok {
+		return pd.PermanentDeleteBatch(ctx, keys)
+	}
+	return d.Driver.DeleteBatch(ctx, keys)
+}
+
 // Copy delegates to the inner driver.
 func (d *DelegateDriver) Copy(ctx context.Context, srcKey, dstKey string) error {
 	if d.Driver == nil {
@@ -232,4 +256,18 @@ func (l *latencyDriver) Delete(ctx context.Context, key string) error {
 	err := l.DelegateDriver.Delete(ctx, key)
 	l.reporter(OpDelete, key, time.Since(start), err)
 	return err
+}
+
+func (l *latencyDriver) PermanentDelete(ctx context.Context, key string) error {
+	start := time.Now()
+	err := l.DelegateDriver.PermanentDelete(ctx, key)
+	l.reporter(OpPermanentDelete, key, time.Since(start), err)
+	return err
+}
+
+func (l *latencyDriver) PermanentDeleteBatch(ctx context.Context, keys []string) ([]string, error) {
+	start := time.Now()
+	deleted, err := l.DelegateDriver.PermanentDeleteBatch(ctx, keys)
+	l.reporter(OpPermanentDelete, "", time.Since(start), err)
+	return deleted, err
 }

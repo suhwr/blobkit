@@ -1210,3 +1210,67 @@ func TestDriver_StreamingPut_AutoResumable_And_Security(t *testing.T) {
 		t.Fatalf("expected ErrSecurityViolation for path traversal, got: %v", err)
 	}
 }
+
+func TestGCS_PermanentDelete_AllGenerations(t *testing.T) {
+	var mu sync.Mutex
+	deletedGens := make(map[string]bool)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("versions") == "true" {
+			resp := map[string]any{
+				"items": []map[string]string{
+					{"name": "temp/file.bin", "generation": "101"},
+					{"name": "temp/file.bin", "generation": "102"},
+					{"name": "temp/file.bin.bak", "generation": "999"},
+				},
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(resp)
+			return
+		}
+		if r.Method == http.MethodDelete {
+			gen := r.URL.Query().Get("generation")
+			mu.Lock()
+			deletedGens[r.URL.Path+"?generation="+gen] = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	driver, err := NewDriver(Config{
+		Name:              "gcs-versioned",
+		Bucket:            "my-bucket",
+		BearerToken:       "test-token",
+		StorageAPIBaseURL: ts.URL + "/storage/v1",
+		UploadAPIBaseURL:  ts.URL + "/upload/storage/v1",
+		HTTPClient:        ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	defer driver.Close()
+
+	if err := driver.PermanentDelete(context.Background(), "temp/file.bin"); err != nil {
+		t.Fatalf("PermanentDelete failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(deletedGens) != 2 {
+		t.Fatalf("expected exactly 2 generations deleted (ignoring prefix sibling), got %+v", deletedGens)
+	}
+	for _, gen := range []string{"101", "102"} {
+		found := false
+		for k := range deletedGens {
+			if strings.HasSuffix(k, "?generation="+gen) {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("expected generation %s to be deleted, got %+v", gen, deletedGens)
+		}
+	}
+}

@@ -1482,3 +1482,113 @@ func TestClient_KeyCollisionPreflight(t *testing.T) {
 	}
 }
 
+type presignStubDriver struct {
+	blobkit.DelegateDriver
+}
+
+func (p *presignStubDriver) PresignPut(ctx context.Context, key string, opts blobkit.PresignOptions) (*blobkit.PresignedURL, error) {
+	return &blobkit.PresignedURL{
+		URL:       "https://upload.example.com/" + key,
+		Method:    "PUT",
+		ExpiresAt: time.Now().UTC().Add(opts.Expiry),
+	}, nil
+}
+
+func TestClient_PresignPut_PreservesLifecycleOptions(t *testing.T) {
+	ctx := context.Background()
+	driver := &presignStubDriver{
+		DelegateDriver: blobkit.NewDelegateDriver(memory.NewDriver(memory.Config{Name: "mem-presign"})),
+	}
+	store := registry.NewMemoryStore()
+
+	client, err := blobkit.New(
+		blobkit.WithDriver(driver),
+		blobkit.WithRegistry(store),
+	)
+	if err != nil {
+		t.Fatalf("New client failed: %v", err)
+	}
+	defer client.Close()
+
+	expires := time.Now().UTC().Add(2 * time.Hour).Truncate(time.Second)
+	retention := time.Now().UTC().Add(1 * time.Hour).Truncate(time.Second)
+
+	_, obj, err := client.PresignPut(ctx, blobkit.PutOptions{
+		Namespace:      "temp",
+		Filename:       "direct.bin",
+		ContentType:    "application/octet-stream",
+		ExpiresAt:      &expires,
+		RetentionUntil: &retention,
+		LegalHold:      true,
+		ClientChecksum: "abc123",
+	}, blobkit.PresignOptions{Expiry: 15 * time.Minute})
+	if err != nil {
+		t.Fatalf("PresignPut failed: %v", err)
+	}
+
+	if obj.ExpiresAt == nil || !obj.ExpiresAt.Equal(expires) {
+		t.Fatalf("expected obj.ExpiresAt=%v, got %v", expires, obj.ExpiresAt)
+	}
+	if obj.RetentionUntil == nil || !obj.RetentionUntil.Equal(retention) {
+		t.Fatalf("expected obj.RetentionUntil=%v, got %v", retention, obj.RetentionUntil)
+	}
+	if !obj.LegalHold || obj.ClientChecksum != "abc123" {
+		t.Fatalf("expected LegalHold=true and ClientChecksum=abc123, got %v / %q", obj.LegalHold, obj.ClientChecksum)
+	}
+
+	rec, err := store.GetByID(ctx, obj.ID)
+	if err != nil {
+		t.Fatalf("GetByID pending presign record failed: %v", err)
+	}
+	if rec.ExpiresAt == nil || !rec.ExpiresAt.Equal(expires) {
+		t.Fatalf("expected registry rec.ExpiresAt=%v, got %v", expires, rec.ExpiresAt)
+	}
+	if rec.RetentionUntil == nil || !rec.RetentionUntil.Equal(retention) {
+		t.Fatalf("expected registry rec.RetentionUntil=%v, got %v", retention, rec.RetentionUntil)
+	}
+	if !rec.LegalHold || rec.ClientChecksum != "abc123" {
+		t.Fatalf("expected registry LegalHold=true and ClientChecksum=abc123, got %v / %q", rec.LegalHold, rec.ClientChecksum)
+	}
+}
+
+func TestClient_PermanentDeleteBatch_EnforcesLockOnSoftDeleted(t *testing.T) {
+	ctx := context.Background()
+	driver := memory.NewDriver(memory.Config{Name: "mem-lock"})
+	store := registry.NewMemoryStore()
+
+	client, err := blobkit.New(
+		blobkit.WithDriver(driver),
+		blobkit.WithRegistry(store),
+	)
+	if err != nil {
+		t.Fatalf("New client failed: %v", err)
+	}
+	defer client.Close()
+
+	obj, err := client.Put(ctx, strings.NewReader("protected"), blobkit.PutOptions{
+		Namespace: "docs",
+		Filename:  "important.txt",
+	})
+	if err != nil {
+		t.Fatalf("Put failed: %v", err)
+	}
+
+	// Simulate soft-deleted record that subsequently has LegalHold enabled in registry
+	delAt := time.Now().UTC().Add(-48 * time.Hour)
+	rec, _ := store.GetByID(ctx, obj.ID)
+	rec.Status = blobkit.StateDeleted
+	rec.DeletedAt = &delAt
+	rec.LegalHold = true
+	if err := store.Save(ctx, rec); err != nil {
+		t.Fatalf("Save locked soft-deleted record failed: %v", err)
+	}
+
+	deleted, err := client.PermanentDeleteBatch(ctx, []string{obj.ID})
+	if !errors.Is(err, blobkit.ErrObjectLocked) {
+		t.Fatalf("expected ErrObjectLocked for soft-deleted legal-hold object, got deleted=%v err=%v", deleted, err)
+	}
+	if len(deleted) != 0 {
+		t.Fatalf("expected 0 objects deleted, got %v", deleted)
+	}
+}
+

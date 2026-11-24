@@ -1198,3 +1198,61 @@ func TestAzure_Copy_SameKey(t *testing.T) {
 	}
 }
 
+func TestAzure_PermanentDelete_VersionsAndSnapshots(t *testing.T) {
+	var mu sync.Mutex
+	var baseDeleteSnapHeader string
+	deletedQueries := make(map[string]bool)
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Query().Get("comp") == "list" {
+			w.Header().Set("Content-Type", "application/xml")
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?>
+<EnumerationResults><Blobs>
+  <Blob><Name>temp/doc.pdf</Name><VersionId>2026-11-23T10:00:00Z</VersionId></Blob>
+  <Blob><Name>temp/doc.pdf</Name><Snapshot>2026-11-23T09:00:00Z</Snapshot></Blob>
+  <Blob><Name>temp/doc.pdf.keep</Name><VersionId>2026-11-23T11:00:00Z</VersionId></Blob>
+</Blobs></EnumerationResults>`))
+			return
+		}
+		if r.Method == http.MethodDelete {
+			mu.Lock()
+			if r.URL.RawQuery == "" {
+				baseDeleteSnapHeader = r.Header.Get("x-ms-delete-snapshots")
+			} else {
+				deletedQueries[r.URL.Path+"?"+r.URL.RawQuery] = true
+			}
+			mu.Unlock()
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer ts.Close()
+
+	driver, err := azure.NewDriver(azure.Config{
+		Name:           "azure-versioned",
+		AccountName:    "mockacct",
+		AccountKey:     "MTIzNDU2Nzg5MDEyMzQ1Njc4OTAxMjM0NTY3ODkwMTI=",
+		Container:      "mycontainer",
+		CustomEndpoint: ts.URL,
+		HTTPClient:     ts.Client(),
+	})
+	if err != nil {
+		t.Fatalf("NewDriver failed: %v", err)
+	}
+	defer driver.Close()
+
+	if err := driver.PermanentDelete(context.Background(), "temp/doc.pdf"); err != nil {
+		t.Fatalf("PermanentDelete failed: %v", err)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if baseDeleteSnapHeader != "include" {
+		t.Fatalf("expected x-ms-delete-snapshots=include on base delete, got %q", baseDeleteSnapHeader)
+	}
+	if len(deletedQueries) != 2 {
+		t.Fatalf("expected 2 version/snapshot deletes (excluding sibling), got %+v", deletedQueries)
+	}
+}
+

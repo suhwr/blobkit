@@ -251,10 +251,8 @@ func (d *Driver) DeleteBatch(ctx context.Context, keys []string) ([]string, erro
 
 	deleted := make([]string, 0, len(keys))
 	for _, k := range keys {
-		if _, ok := d.items[k]; ok {
-			delete(d.items, k)
-			deleted = append(deleted, k)
-		}
+		delete(d.items, k)
+		deleted = append(deleted, k)
 	}
 	return deleted, nil
 }

@@ -337,3 +337,50 @@ func TestSQLiteStore_SubNamespace_DeletedBefore_AndOrdering(t *testing.T) {
 	}
 }
 
+func TestSQLiteStore_FindExpiredByProviders_ExcludesLocked(t *testing.T) {
+	ctx := context.Background()
+	store, err := sqlite.New(sqlite.Config{
+		FilePath:    ":memory:",
+		AutoMigrate: true,
+	})
+	if err != nil {
+		t.Fatalf("failed to init sqlite store: %v", err)
+	}
+	defer store.Close()
+
+	now := time.Now().UTC()
+	older := now.Add(-2 * time.Hour)
+	past := now.Add(-10 * time.Minute)
+	future := now.Add(24 * time.Hour)
+
+	records := []*blobkit.Record{
+		{ObjectID: "r2-hold", Key: "r2/hold.bin", Provider: "r2-primary", Status: blobkit.StateCommitted, ExpiresAt: &older, LegalHold: true},
+		{ObjectID: "r2-ret", Key: "r2/ret.bin", Provider: "r2-primary", Status: blobkit.StateCommitted, ExpiresAt: &older, RetentionUntil: &future},
+		{ObjectID: "r2-ok", Key: "r2/ok.bin", Provider: "r2-primary", Status: blobkit.StateCommitted, ExpiresAt: &past},
+		{ObjectID: "b2-ok", Key: "b2/ok.bin", Provider: "b2-primary", Status: blobkit.StateCommitted, ExpiresAt: &older},
+	}
+	for _, r := range records {
+		if err := store.Save(ctx, r); err != nil {
+			t.Fatalf("Save %s failed: %v", r.ObjectID, err)
+		}
+	}
+
+	// Query scoped to r2-primary with limit 1: must skip locked r2 records AND b2 record, returning r2-ok!
+	r2Expired, err := store.FindExpiredByProviders(ctx, now, []string{"r2-primary"}, 1)
+	if err != nil {
+		t.Fatalf("FindExpiredByProviders failed: %v", err)
+	}
+	if len(r2Expired) != 1 || r2Expired[0].ObjectID != "r2-ok" {
+		t.Fatalf("expected only r2-ok, got %+v", r2Expired)
+	}
+
+	// Query across both providers: returns b2-ok then r2-ok (ordered by expires_at ASC), excluding locked ones
+	allExpired, err := store.FindExpiredByProviders(ctx, now, []string{"r2-primary", "b2-primary"}, 10)
+	if err != nil {
+		t.Fatalf("FindExpiredByProviders all failed: %v", err)
+	}
+	if len(allExpired) != 2 || allExpired[0].ObjectID != "b2-ok" || allExpired[1].ObjectID != "r2-ok" {
+		t.Fatalf("expected [b2-ok, r2-ok], got %+v", allExpired)
+	}
+}
+

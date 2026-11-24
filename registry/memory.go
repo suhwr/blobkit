@@ -109,6 +109,15 @@ func (s *MemoryStore) Find(ctx context.Context, filter Filter) ([]Record, error)
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
+	var providerSet map[string]struct{}
+	if len(filter.Providers) > 0 {
+		providerSet = make(map[string]struct{}, len(filter.Providers))
+		for _, p := range filter.Providers {
+			providerSet[p] = struct{}{}
+		}
+	}
+	nowUTC := time.Now().UTC()
+
 	var matched []Record
 	for _, rec := range s.records {
 		if rec.Status == blobkit.StateDeleted && filter.Status != blobkit.StateDeleted {
@@ -138,14 +147,30 @@ func (s *MemoryStore) Find(ctx context.Context, filter Filter) ([]Record, error)
 		if filter.Provider != "" && rec.Provider != filter.Provider {
 			continue
 		}
+		if providerSet != nil {
+			if _, ok := providerSet[rec.Provider]; !ok {
+				continue
+			}
+		}
 		if filter.CreatedAfter != nil && rec.CreatedAt.Before(*filter.CreatedAfter) {
 			continue
 		}
 		if filter.CreatedBefore != nil && rec.CreatedAt.After(*filter.CreatedBefore) {
 			continue
 		}
+		if filter.UpdatedBefore != nil && rec.UpdatedAt.After(*filter.UpdatedBefore) {
+			continue
+		}
 		if filter.DeletedBefore != nil && (rec.DeletedAt == nil || rec.DeletedAt.After(*filter.DeletedBefore)) {
 			continue
+		}
+		if filter.ExpiresBefore != nil && (rec.ExpiresAt == nil || rec.ExpiresAt.After(*filter.ExpiresBefore)) {
+			continue
+		}
+		if filter.ExcludeLocked {
+			if rec.LegalHold || (rec.RetentionUntil != nil && rec.RetentionUntil.After(nowUTC)) {
+				continue
+			}
 		}
 
 		// Metadata key-value matching
@@ -303,11 +328,23 @@ func (s *MemoryStore) HardDelete(ctx context.Context, objectID string) error {
 }
 
 func (s *MemoryStore) FindExpired(ctx context.Context, before time.Time, limit int) ([]Record, error) {
+	return s.FindExpiredByProviders(ctx, before, nil, limit)
+}
+
+func (s *MemoryStore) FindExpiredByProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
+	}
+
+	var providerSet map[string]struct{}
+	if len(providers) > 0 {
+		providerSet = make(map[string]struct{}, len(providers))
+		for _, p := range providers {
+			providerSet[p] = struct{}{}
+		}
 	}
 
 	var expired []Record
@@ -318,14 +355,26 @@ func (s *MemoryStore) FindExpired(ctx context.Context, before time.Time, limit i
 		if rec.LegalHold {
 			continue
 		}
+		if rec.RetentionUntil != nil && rec.RetentionUntil.After(before) {
+			continue
+		}
+		if providerSet != nil {
+			if _, ok := providerSet[rec.Provider]; !ok {
+				continue
+			}
+		}
 		if rec.ExpiresAt != nil && !rec.ExpiresAt.After(before) {
 			recCopy := rec
 			recCopy.Metadata = cloneMetadata(rec.Metadata)
 			expired = append(expired, recCopy)
-			if len(expired) >= limit {
-				break
-			}
 		}
+	}
+
+	sort.Slice(expired, func(i, j int) bool {
+		return expired[i].ExpiresAt.Before(*expired[j].ExpiresAt)
+	})
+	if len(expired) > limit {
+		expired = expired[:limit]
 	}
 	return expired, nil
 }

@@ -126,14 +126,27 @@ type Filter struct {
 	// Provider filters by storage driver name.
 	Provider string
 
+	// Providers filters by any matching storage driver name (OR semantics).
+	// When non-empty, only records whose Provider is in Providers are returned.
+	Providers []string
+
 	// CreatedAfter filters records created on or after this timestamp.
 	CreatedAfter *time.Time
 
 	// CreatedBefore filters records created on or before this timestamp.
 	CreatedBefore *time.Time
 
+	// UpdatedBefore filters records last updated on or before this timestamp.
+	UpdatedBefore *time.Time
+
 	// DeletedBefore filters records deleted on or before this timestamp.
 	DeletedBefore *time.Time
+
+	// ExpiresBefore filters records with non-null ExpiresAt on or before this timestamp.
+	ExpiresBefore *time.Time
+
+	// ExcludeLocked filters out records protected by LegalHold or an active RetentionUntil.
+	ExcludeLocked bool
 
 	// Metadata requires matching key-value pairs.
 	Metadata map[string]string
@@ -192,4 +205,11 @@ type MetadataStore interface {
 
 	// Close gracefully closes any open database pool connections.
 	Close() error
+}
+
+// ScopedLifecycleStore is an optional MetadataStore extension enabling provider-scoped
+// expired object queries so multi-service deployments sharing one registry only sweep
+// objects belonging to storage providers registered on the local client.
+type ScopedLifecycleStore interface {
+	FindExpiredByProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error)
 }

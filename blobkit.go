@@ -51,6 +51,45 @@ func cloneMetadata(m map[string]string) map[string]string {
 	return cp
 }
 
+func permanentDeleteDriverKey(ctx context.Context, driver Driver, key string) error {
+	if pd, ok := driver.(PermanentDeleter); ok {
+		return pd.PermanentDelete(ctx, key)
+	}
+	return driver.Delete(ctx, key)
+}
+
+func permanentDeleteDriverBatch(ctx context.Context, driver Driver, keys []string) ([]string, error) {
+	if pd, ok := driver.(PermanentDeleter); ok {
+		return pd.PermanentDeleteBatch(ctx, keys)
+	}
+	return driver.DeleteBatch(ctx, keys)
+}
+
+// RegisteredProviders returns the distinct names of all storage drivers configured on this client's router.
+func (c *Client) RegisteredProviders() []string {
+	if c.router == nil {
+		return nil
+	}
+	drivers := c.router.AllDrivers()
+	names := make([]string, 0, len(drivers))
+	seen := make(map[string]struct{}, len(drivers))
+	for _, d := range drivers {
+		if d == nil {
+			continue
+		}
+		name := d.Name()
+		if name == "" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		names = append(names, name)
+	}
+	return names
+}
+
 // New constructs a new BlobKit Client configured with the provided options.
 func New(options ...Option) (*Client, error) {
 	c := &Client{
@@ -190,11 +229,23 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		vis = c.defaultVisibility
 	}
 
+	// 5. Select driver from router before writing pending record so provider is always tracked
+	driver, err := c.router.Select(ctx, RouteContext{
+		Op:             OpPut,
+		Key:            storageKey,
+		Namespace:      opts.Namespace,
+		ForcedProvider: opts.Provider,
+	})
+	if err != nil {
+		return nil, WrapError("route_driver", storageKey, "", err)
+	}
+
 	obj := &Object{
 		ID:               objID,
 		Namespace:        opts.Namespace,
 		OwnerID:          opts.OwnerID,
 		Key:              storageKey,
+		Provider:         driver.Name(),
 		ContentType:      detectedMIME,
 		OriginalFilename: opts.Filename,
 		Visibility:       vis,
@@ -207,13 +258,14 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		CreatedAt:        time.Now().UTC(),
 	}
 
-	// 5. Record initial pending state in database registry if enabled
+	// 6. Record initial pending state in database registry if enabled
 	if c.registry != nil {
 		rec := &Record{
 			ObjectID:         obj.ID,
 			Namespace:        obj.Namespace,
 			OwnerID:          obj.OwnerID,
 			Key:              obj.Key,
+			Provider:         obj.Provider,
 			MIMEType:         obj.ContentType,
 			OriginalFilename: obj.OriginalFilename,
 			Visibility:       obj.Visibility,
@@ -226,20 +278,8 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 			CreatedAt:        obj.CreatedAt,
 		}
 		if saveErr := c.registry.Save(ctx, rec); saveErr != nil {
-			return nil, WrapError("registry_save_pending", obj.Key, "", saveErr)
+			return nil, WrapError("registry_save_pending", obj.Key, obj.Provider, saveErr)
 		}
-	}
-
-	// 6. Select driver from router
-	driver, err := c.router.Select(ctx, RouteContext{
-		Op:             OpPut,
-		Key:            storageKey,
-		Namespace:      opts.Namespace,
-		ForcedProvider: opts.Provider,
-	})
-	if err != nil {
-		c.abortRegistry(ctx, obj.ID)
-		return nil, WrapError("route_driver", storageKey, "", err)
 	}
 
 	// 7. Calculate streaming SHA-256 via io.TeeReader without RAM bloat
@@ -261,7 +301,7 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 	if opts.ClientChecksum != "" && !strings.EqualFold(calculatedHash, opts.ClientChecksum) {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
-		_ = driver.Delete(cleanupCtx, savedObj.Key)
+		_ = permanentDeleteDriverKey(cleanupCtx, driver, savedObj.Key)
 		c.abortRegistry(ctx, obj.ID)
 		return nil, WrapError("checksum_verify", savedObj.Key, driver.Name(), ErrChecksumMismatch)
 	}
@@ -310,7 +350,7 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		if err = c.registry.Save(ctx, rec); err != nil {
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
-			_ = driver.Delete(cleanupCtx, savedObj.Key)
+			_ = permanentDeleteDriverKey(cleanupCtx, driver, savedObj.Key)
 			c.abortRegistry(ctx, obj.ID)
 			return nil, WrapError("registry_save_committed", savedObj.Key, savedObj.Provider, err)
 		}
@@ -542,7 +582,7 @@ func (c *Client) Delete(ctx context.Context, target string) (err error) {
 		return err
 	}
 
-	if delErr := driver.Delete(ctx, key); delErr != nil {
+	if delErr := permanentDeleteDriverKey(ctx, driver, key); delErr != nil {
 		c.router.ReportFailure(driver.Name(), delErr)
 		err = delErr
 		return err
@@ -652,7 +692,7 @@ func (c *Client) DeleteBatch(ctx context.Context, targets []string) (deleted []s
 			keys[i] = item.key
 		}
 
-		delBatch, dErr := driver.DeleteBatch(ctx, keys)
+		delBatch, dErr := permanentDeleteDriverBatch(ctx, driver, keys)
 		deleted = append(deleted, delBatch...)
 
 		delSet := make(map[string]bool, len(delBatch))
@@ -922,7 +962,7 @@ func (c *Client) Copy(ctx context.Context, srcTarget string, dstOpts PutOptions)
 		copiedObj, err := dstDriver.Head(ctx, dstKey)
 		if err != nil {
 			if !dstPreexisted {
-				_ = dstDriver.Delete(ctx, dstKey)
+				_ = permanentDeleteDriverKey(ctx, dstDriver, dstKey)
 			}
 			return nil, err
 		}
@@ -984,7 +1024,7 @@ func (c *Client) Copy(ctx context.Context, srcTarget string, dstOpts PutOptions)
 			}
 			if err := c.registry.Save(ctx, rec); err != nil {
 				if !dstPreexisted {
-					_ = dstDriver.Delete(ctx, copiedObj.Key)
+					_ = permanentDeleteDriverKey(ctx, dstDriver, copiedObj.Key)
 				}
 				c.abortRegistry(ctx, copiedObj.ID)
 				return nil, WrapError("registry_save_copy", copiedObj.Key, copiedObj.Provider, err)
@@ -1208,6 +1248,10 @@ func (c *Client) PresignPut(ctx context.Context, opts PutOptions, presignOpts Pr
 		Visibility:       vis,
 		Status:           StatePending,
 		Metadata:         opts.Metadata,
+		RetentionUntil:   opts.RetentionUntil,
+		ExpiresAt:        opts.ExpiresAt,
+		LegalHold:        opts.LegalHold,
+		ClientChecksum:   opts.ClientChecksum,
 		CreatedAt:        time.Now().UTC(),
 	}
 
@@ -1236,6 +1280,10 @@ func (c *Client) PresignPut(ctx context.Context, opts PutOptions, presignOpts Pr
 			Visibility:       obj.Visibility,
 			Status:           StatePending,
 			Metadata:         obj.Metadata,
+			RetentionUntil:   obj.RetentionUntil,
+			ExpiresAt:        obj.ExpiresAt,
+			LegalHold:        obj.LegalHold,
+			ClientChecksum:   obj.ClientChecksum,
 			CreatedAt:        obj.CreatedAt,
 		}
 		if saveErr := c.registry.Save(ctx, rec); saveErr != nil {
@@ -1325,7 +1373,7 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 	if c.registry != nil {
 		rec, err := c.registry.GetByID(ctx, cleanTarget)
 		if err == nil && rec != nil {
-			if rec.Status == StateCommitted || (allowDeleted && rec.Status == StateDeleted) {
+			if rec.Status == StateCommitted || (allowDeleted && (rec.Status == StateDeleted || rec.Status == StateAborted)) {
 				return rec.Key, rec.Provider, nil
 			}
 			return "", "", WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound)
@@ -1334,20 +1382,22 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 		cleanKey := strings.TrimLeft(cleanTarget, "/")
 		recByKey, errByKey := c.registry.GetByKey(ctx, cleanKey)
 		if errByKey == nil && recByKey != nil {
-			if recByKey.Status == StateCommitted || (allowDeleted && recByKey.Status == StateDeleted) {
+			if recByKey.Status == StateCommitted || (allowDeleted && (recByKey.Status == StateDeleted || recByKey.Status == StateAborted)) {
 				return recByKey.Key, recByKey.Provider, nil
 			}
 			return "", "", WrapError("resolve_target", cleanKey, recByKey.Provider, ErrObjectNotFound)
 		}
 
 		if allowDeleted {
-			recs, _ := c.registry.Find(ctx, Filter{ObjectID: cleanTarget, Status: StateDeleted})
-			if len(recs) > 0 {
-				return recs[0].Key, recs[0].Provider, nil
-			}
-			recsByKey, _ := c.registry.Find(ctx, Filter{Key: cleanKey, Status: StateDeleted})
-			if len(recsByKey) > 0 {
-				return recsByKey[0].Key, recsByKey[0].Provider, nil
+			for _, st := range []LifecycleState{StateDeleted, StateAborted} {
+				recs, _ := c.registry.Find(ctx, Filter{ObjectID: cleanTarget, Status: st})
+				if len(recs) > 0 {
+					return recs[0].Key, recs[0].Provider, nil
+				}
+				recsByKey, _ := c.registry.Find(ctx, Filter{Key: cleanKey, Status: st})
+				if len(recsByKey) > 0 {
+					return recsByKey[0].Key, recsByKey[0].Provider, nil
+				}
 			}
 		}
 
@@ -1492,23 +1542,14 @@ func (c *Client) PermanentDelete(ctx context.Context, target string) error {
 	}
 
 	var rec *Record
+	var namespace string
 	if c.registry != nil {
-		rec, _ = c.registry.GetByID(ctx, target)
-		if rec == nil {
-			rec, _ = c.registry.GetByKey(ctx, key)
-		}
-		if rec == nil {
-			recs, _ := c.registry.Find(ctx, Filter{ObjectID: target, Status: StateDeleted})
-			if len(recs) > 0 {
-				rec = &recs[0]
-			} else {
-				recsByKey, _ := c.registry.Find(ctx, Filter{Key: key, Status: StateDeleted})
-				if len(recsByKey) > 0 {
-					rec = &recsByKey[0]
-				}
-			}
-		}
+		rec = c.findRecordIncludingDeleted(ctx, target, key)
 		if rec != nil {
+			namespace = rec.Namespace
+			if providerName == "" {
+				providerName = rec.Provider
+			}
 			if rec.LegalHold {
 				err = WrapError("permanent_delete", key, providerName, ErrObjectLocked)
 				return err
@@ -1521,16 +1562,17 @@ func (c *Client) PermanentDelete(ctx context.Context, target string) error {
 	}
 
 	driver, rErr := c.router.Select(ctx, RouteContext{
-		Op:             OpDelete,
+		Op:             OpPermanentDelete,
 		Key:            key,
+		Namespace:      namespace,
 		ForcedProvider: providerName,
 	})
 	if rErr != nil {
-		err = WrapError("route_driver", key, "", rErr)
+		err = WrapError("route_driver", key, providerName, rErr)
 		return err
 	}
 
-	if delErr := driver.Delete(ctx, key); delErr != nil {
+	if delErr := permanentDeleteDriverKey(ctx, driver, key); delErr != nil {
 		c.router.ReportFailure(driver.Name(), delErr)
 		err = delErr
 		return err
@@ -1550,8 +1592,39 @@ func (c *Client) PermanentDelete(ctx context.Context, target string) error {
 	return nil
 }
 
+func (c *Client) findRecordIncludingDeleted(ctx context.Context, target, key string) *Record {
+	if c.registry == nil {
+		return nil
+	}
+	cleanTarget := strings.TrimSpace(target)
+	if strings.HasPrefix(cleanTarget, "blobkit:") && !strings.HasPrefix(cleanTarget, "blobkit://") {
+		cleanTarget = strings.TrimPrefix(cleanTarget, "blobkit:")
+	}
+	rec, _ := c.registry.GetByID(ctx, cleanTarget)
+	if rec == nil && key != "" {
+		rec, _ = c.registry.GetByKey(ctx, key)
+	}
+	if rec != nil {
+		return rec
+	}
+	for _, st := range []LifecycleState{StateDeleted, StateAborted} {
+		recs, _ := c.registry.Find(ctx, Filter{ObjectID: cleanTarget, Status: st, Limit: 1})
+		if len(recs) > 0 {
+			return &recs[0]
+		}
+		if key != "" {
+			recsByKey, _ := c.registry.Find(ctx, Filter{Key: key, Status: st, Limit: 1})
+			if len(recsByKey) > 0 {
+				return &recsByKey[0]
+			}
+		}
+	}
+	return nil
+}
+
 // PermanentDeleteBatch removes multiple objects in bulk by grouping them by provider
-// and invoking Driver.DeleteBatch, with automatic metadata cleanup and cache eviction.
+// and invoking PermanentDeleter.PermanentDeleteBatch (falling back to Driver.DeleteBatch),
+// with automatic metadata cleanup and cache eviction.
 func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]string, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -1585,10 +1658,7 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 		objID := target
 		var namespace string
 		if c.registry != nil {
-			rec, _ := c.registry.GetByID(ctx, target)
-			if rec == nil {
-				rec, _ = c.registry.GetByKey(ctx, key)
-			}
+			rec := c.findRecordIncludingDeleted(ctx, target, key)
 			if rec != nil {
 				objID = rec.ObjectID
 				namespace = rec.Namespace
@@ -1638,7 +1708,7 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 			itemByKey[it.key] = it
 		}
 
-		deletedKeys, delErr := driver.DeleteBatch(ctx, keys)
+		deletedKeys, delErr := permanentDeleteDriverBatch(ctx, driver, keys)
 		if delErr != nil {
 			c.router.ReportFailure(driver.Name(), delErr)
 			errs = append(errs, delErr)
@@ -1647,7 +1717,10 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 		}
 
 		for _, delKey := range deletedKeys {
-			it := itemByKey[delKey]
+			it, ok := itemByKey[delKey]
+			if !ok {
+				continue
+			}
 			allDeleted = append(allDeleted, it.target)
 			if c.registry != nil && it.objectID != "" {
 				if hErr := c.registry.HardDelete(ctx, it.objectID); hErr != nil && !IsNotFound(hErr) {
@@ -1657,6 +1730,9 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 			if c.cache != nil {
 				c.cache.Delete(it.target)
 				c.cache.Delete(delKey)
+				if it.objectID != "" {
+					c.cache.Delete(it.objectID)
+				}
 			}
 		}
 	}
@@ -2181,13 +2257,57 @@ func (c *Client) FindExpiredObjects(ctx context.Context, before time.Time, limit
 	return c.registry.FindExpired(ctx, before, limit)
 }
 
+// FindExpiredObjectsForProviders returns expired committed records scoped to the specified
+// provider names. When providers is empty, all expired records are returned.
+func (c *Client) FindExpiredObjectsForProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error) {
+	if c.registry == nil {
+		return nil, nil
+	}
+	if len(providers) == 0 {
+		return c.registry.FindExpired(ctx, before, limit)
+	}
+	if scoped, ok := c.registry.(ScopedLifecycleStore); ok {
+		return scoped.FindExpiredByProviders(ctx, before, providers, limit)
+	}
+
+	// Fallback for custom MetadataStore implementations without ScopedLifecycleStore
+	recs, err := c.registry.FindExpired(ctx, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	allowed := make(map[string]struct{}, len(providers))
+	for _, p := range providers {
+		allowed[p] = struct{}{}
+	}
+	filtered := make([]Record, 0, len(recs))
+	for _, r := range recs {
+		if _, ok := allowed[r.Provider]; ok {
+			filtered = append(filtered, r)
+		}
+	}
+	return filtered, nil
+}
+
 // FindSoftDeletedObjects returns records marked as soft-deleted before the specified cutoff.
 func (c *Client) FindSoftDeletedObjects(ctx context.Context, before time.Time, limit int) ([]Record, error) {
+	return c.FindSoftDeletedObjectsForProviders(ctx, before, nil, limit)
+}
+
+// FindSoftDeletedObjectsForProviders returns soft-deleted records before cutoff, optionally scoped to providers.
+func (c *Client) FindSoftDeletedObjectsForProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error) {
 	if c.registry == nil {
 		return nil, nil
 	}
 	if limit <= 0 {
 		limit = 100
+	}
+
+	var allowed map[string]struct{}
+	if len(providers) > 0 {
+		allowed = make(map[string]struct{}, len(providers))
+		for _, p := range providers {
+			allowed[p] = struct{}{}
+		}
 	}
 
 	var res []Record
@@ -2200,7 +2320,9 @@ func (c *Client) FindSoftDeletedObjects(ctx context.Context, before time.Time, l
 	for {
 		records, err := c.registry.Find(ctx, Filter{
 			Status:        StateDeleted,
+			Providers:     providers,
 			DeletedBefore: &before,
+			ExcludeLocked: true,
 			Limit:         batchSize,
 			Offset:        offset,
 		})
@@ -2212,6 +2334,11 @@ func (c *Client) FindSoftDeletedObjects(ctx context.Context, before time.Time, l
 		}
 
 		for _, r := range records {
+			if allowed != nil {
+				if _, ok := allowed[r.Provider]; !ok {
+					continue
+				}
+			}
 			if r.DeletedAt != nil && !r.DeletedAt.After(before) {
 				res = append(res, r)
 				if len(res) >= limit {
@@ -2226,6 +2353,58 @@ func (c *Client) FindSoftDeletedObjects(ctx context.Context, before time.Time, l
 		offset += len(records)
 	}
 
+	return res, nil
+}
+
+// FindStaleAbortedObjectsForProviders returns aborted upload records older than before,
+// optionally scoped to providers (plus empty-provider records when includeEmptyProvider is true).
+func (c *Client) FindStaleAbortedObjectsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]Record, error) {
+	if c.registry == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+
+	var queryProviders []string
+	var allowed map[string]struct{}
+	if len(providers) > 0 {
+		queryProviders = make([]string, 0, len(providers)+1)
+		allowed = make(map[string]struct{}, len(providers)+1)
+		for _, p := range providers {
+			queryProviders = append(queryProviders, p)
+			allowed[p] = struct{}{}
+		}
+		if includeEmptyProvider {
+			queryProviders = append(queryProviders, "")
+			allowed[""] = struct{}{}
+		}
+	}
+
+	records, err := c.registry.Find(ctx, Filter{
+		Status:        StateAborted,
+		Providers:     queryProviders,
+		UpdatedBefore: &before,
+		Limit:         limit,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	res := make([]Record, 0, len(records))
+	for _, r := range records {
+		if allowed != nil {
+			if _, ok := allowed[r.Provider]; !ok {
+				continue
+			}
+		}
+		if !r.UpdatedAt.After(before) {
+			res = append(res, r)
+			if len(res) >= limit {
+				break
+			}
+		}
+	}
 	return res, nil
 }
 
