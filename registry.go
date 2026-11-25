@@ -213,3 +213,25 @@ type MetadataStore interface {
 type ScopedLifecycleStore interface {
 	FindExpiredByProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error)
 }
+
+// BatchLookupStore is an optional MetadataStore extension enabling single-round-trip
+// batch lookups and guarded batch hard deletes.
+type BatchLookupStore interface {
+	// GetByIDsIncludingDeleted retrieves records for any matching object_id regardless of lifecycle status.
+	GetByIDsIncludingDeleted(ctx context.Context, objectIDs []string) ([]Record, error)
+
+	// GetByKeys retrieves active (non-deleted) records matching any of the given storage keys.
+	GetByKeys(ctx context.Context, keys []string) ([]Record, error)
+
+	// HardDeleteBatchConditionally hard-deletes rows in objectIDs while respecting locks and concurrent restores:
+	// - onlyNotCommittedIDs: deleted only when status <> 'COMMITTED'
+	// - committedIDs: deleted regardless of status when explicitly purged
+	// All deletions require legal_hold = false and (retention_until IS NULL OR retention_until <= now).
+	HardDeleteBatchConditionally(ctx context.Context, onlyNotCommittedIDs, committedIDs []string) (int64, error)
+}
+
+// KeysetReconcileStore is an optional MetadataStore extension supporting cursor-paginated
+// scans over committed records so live repairs never skip subsequent rows.
+type KeysetReconcileStore interface {
+	FindCommittedAfter(ctx context.Context, afterObjectID string, limit int) ([]Record, error)
+}

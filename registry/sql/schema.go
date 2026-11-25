@@ -39,7 +39,6 @@ func AutoMigrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_status_expires ON blobkit_records(status, expires_at);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_namespace_status ON blobkit_records(namespace, status);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_owner_status ON blobkit_records(owner_id, status);`,
-			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_storage_key ON blobkit_records(storage_key);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_deleted_at ON blobkit_records(deleted_at);`,
 
 			`CREATE TABLE IF NOT EXISTS blobkit_sessions (
@@ -87,7 +86,6 @@ func AutoMigrate(ctx context.Context, db *sql.DB, dialect Dialect) error {
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_status_expires ON blobkit_records(status, expires_at);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_namespace_status ON blobkit_records(namespace, status);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_owner_status ON blobkit_records(owner_id, status);`,
-			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_storage_key ON blobkit_records(storage_key);`,
 			`CREATE INDEX IF NOT EXISTS idx_blobkit_records_deleted_at ON blobkit_records(deleted_at);`,
 
 			`CREATE TABLE IF NOT EXISTS blobkit_sessions (

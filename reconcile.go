@@ -30,15 +30,27 @@ func (c *Client) Reconcile(ctx context.Context, dryRun bool) (*ReconciliationRep
 		MismatchedSize: make([]string, 0),
 	}
 
-	// 1. Audit all committed registry records
-	offset := 0
+	// 1. Audit all committed registry records using keyset pagination when supported
+	// so live ghost repairs (which transition status away from COMMITTED) never shift
+	// subsequent page offsets.
 	const reconcileBatchSize = 1000
+	keysetStore, hasKeyset := c.registry.(KeysetReconcileStore)
+	afterObjectID := ""
+	offset := 0
 	for {
-		recs, err := c.registry.Find(ctx, Filter{
-			Status: StateCommitted,
-			Limit:  reconcileBatchSize,
-			Offset: offset,
-		})
+		var (
+			recs []Record
+			err  error
+		)
+		if hasKeyset {
+			recs, err = keysetStore.FindCommittedAfter(ctx, afterObjectID, reconcileBatchSize)
+		} else {
+			recs, err = c.registry.Find(ctx, Filter{
+				Status: StateCommitted,
+				Limit:  reconcileBatchSize,
+				Offset: offset,
+			})
+		}
 		if err != nil {
 			return nil, WrapError("reconcile_find_records", "", "", err)
 		}
@@ -71,10 +83,7 @@ func (c *Client) Reconcile(ctx context.Context, dryRun bool) (*ReconciliationRep
 					if !dryRun {
 						if err := c.registry.UpdateStatus(ctx, rec.ObjectID, StateDeleted); err == nil {
 							report.Repaired++
-							if c.cache != nil {
-								c.cache.Delete(rec.ObjectID)
-								c.cache.Delete(rec.Key)
-							}
+							c.evictCache(rec.ObjectID, rec.Key)
 						}
 					}
 				}
@@ -89,10 +98,15 @@ func (c *Client) Reconcile(ctx context.Context, dryRun bool) (*ReconciliationRep
 		if len(recs) < reconcileBatchSize {
 			break
 		}
-		offset += len(recs)
+		if hasKeyset {
+			afterObjectID = recs[len(recs)-1].ObjectID
+		} else {
+			offset += len(recs)
+		}
 	}
 
-	// 2. Audit storage drivers for orphan files
+	// 2. Audit storage drivers for orphan files (batched key lookup when supported)
+	batchStore, hasBatchKeys := c.registry.(BatchLookupStore)
 	drivers := c.router.AllDrivers()
 	for _, d := range drivers {
 		select {
@@ -108,12 +122,46 @@ func (c *Client) Reconcile(ctx context.Context, dryRun bool) (*ReconciliationRep
 				break
 			}
 
-			for _, obj := range listRes.Objects {
-				report.TotalChecked++
-				cleanKey := strings.TrimLeft(obj.Key, "/")
-				regRec, regErr := c.registry.GetByKey(ctx, cleanKey)
-				if regErr != nil || regRec == nil || regRec.Status != StateCommitted {
-					report.OrphanObjects = append(report.OrphanObjects, obj.Key)
+			if hasBatchKeys && len(listRes.Objects) > 0 {
+				cleanKeys := make([]string, 0, len(listRes.Objects))
+				for _, obj := range listRes.Objects {
+					if ck := strings.TrimLeft(obj.Key, "/"); ck != "" {
+						cleanKeys = append(cleanKeys, ck)
+					}
+				}
+				recs, batchErr := batchStore.GetByKeys(ctx, cleanKeys)
+				if batchErr == nil {
+					recByKey := make(map[string]*Record, len(recs))
+					for i := range recs {
+						r := &recs[i]
+						recByKey[r.Key] = r
+					}
+					for _, obj := range listRes.Objects {
+						report.TotalChecked++
+						cleanKey := strings.TrimLeft(obj.Key, "/")
+						regRec, ok := recByKey[cleanKey]
+						if !ok || regRec.Status != StateCommitted {
+							report.OrphanObjects = append(report.OrphanObjects, obj.Key)
+						}
+					}
+				} else {
+					for _, obj := range listRes.Objects {
+						report.TotalChecked++
+						cleanKey := strings.TrimLeft(obj.Key, "/")
+						regRec, regErr := c.registry.GetByKey(ctx, cleanKey)
+						if regErr != nil || regRec == nil || regRec.Status != StateCommitted {
+							report.OrphanObjects = append(report.OrphanObjects, obj.Key)
+						}
+					}
+				}
+			} else {
+				for _, obj := range listRes.Objects {
+					report.TotalChecked++
+					cleanKey := strings.TrimLeft(obj.Key, "/")
+					regRec, regErr := c.registry.GetByKey(ctx, cleanKey)
+					if regErr != nil || regRec == nil || regRec.Status != StateCommitted {
+						report.OrphanObjects = append(report.OrphanObjects, obj.Key)
+					}
 				}
 			}
 

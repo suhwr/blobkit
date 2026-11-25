@@ -379,6 +379,136 @@ func (s *MemoryStore) FindExpiredByProviders(ctx context.Context, before time.Ti
 	return expired, nil
 }
 
+// GetByIDsIncludingDeleted retrieves matching records regardless of lifecycle status.
+func (s *MemoryStore) GetByIDsIncludingDeleted(ctx context.Context, objectIDs []string) ([]Record, error) {
+	if len(objectIDs) == 0 {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	seen := make(map[string]struct{}, len(objectIDs))
+	out := make([]Record, 0, len(objectIDs))
+	for _, id := range objectIDs {
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		if rec, ok := s.records[id]; ok {
+			cp := rec
+			cp.Metadata = cloneMetadata(rec.Metadata)
+			out = append(out, cp)
+		}
+	}
+	return out, nil
+}
+
+// GetByKeys retrieves active (non-deleted) records matching any of the provided storage keys.
+func (s *MemoryStore) GetByKeys(ctx context.Context, keys []string) ([]Record, error) {
+	if len(keys) == 0 {
+		return nil, nil
+	}
+
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	seen := make(map[string]struct{}, len(keys))
+	out := make([]Record, 0, len(keys))
+	for _, k := range keys {
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		id, ok := s.byKey[k]
+		if !ok {
+			continue
+		}
+		rec, exists := s.records[id]
+		if !exists || rec.Status == blobkit.StateDeleted {
+			continue
+		}
+		cp := rec
+		cp.Metadata = cloneMetadata(rec.Metadata)
+		out = append(out, cp)
+	}
+	return out, nil
+}
+
+// HardDeleteBatchConditionally purges records matching onlyNotCommittedIDs / committedIDs
+// while honoring legal holds, active retention locks, and concurrent Restore transitions.
+func (s *MemoryStore) HardDeleteBatchConditionally(ctx context.Context, onlyNotCommittedIDs, committedIDs []string) (int64, error) {
+	if len(onlyNotCommittedIDs) == 0 && len(committedIDs) == 0 {
+		return 0, nil
+	}
+
+	now := time.Now().UTC()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var deleted int64
+	purgeOne := func(id string, requireNotCommitted bool) {
+		if id == "" {
+			return
+		}
+		rec, ok := s.records[id]
+		if !ok {
+			return
+		}
+		if requireNotCommitted && rec.Status == blobkit.StateCommitted {
+			return
+		}
+		if rec.LegalHold || (rec.RetentionUntil != nil && rec.RetentionUntil.After(now)) {
+			return
+		}
+		if rec.Key != "" && s.byKey[rec.Key] == id {
+			delete(s.byKey, rec.Key)
+		}
+		delete(s.records, id)
+		deleted++
+	}
+
+	for _, id := range onlyNotCommittedIDs {
+		purgeOne(id, true)
+	}
+	for _, id := range committedIDs {
+		purgeOne(id, false)
+	}
+	return deleted, nil
+}
+
+// FindCommittedAfter returns committed records ordered by ObjectID strictly after afterObjectID.
+func (s *MemoryStore) FindCommittedAfter(ctx context.Context, afterObjectID string, limit int) ([]Record, error) {
+	if limit <= 0 {
+		limit = 1000
+	}
+
+	s.mu.RLock()
+	matched := make([]Record, 0)
+	for _, rec := range s.records {
+		if rec.Status == blobkit.StateCommitted && rec.ObjectID > afterObjectID {
+			cp := rec
+			cp.Metadata = cloneMetadata(rec.Metadata)
+			matched = append(matched, cp)
+		}
+	}
+	s.mu.RUnlock()
+
+	sort.Slice(matched, func(i, j int) bool {
+		return matched[i].ObjectID < matched[j].ObjectID
+	})
+	if len(matched) > limit {
+		matched = matched[:limit]
+	}
+	return matched, nil
+}
+
 func (s *MemoryStore) SaveSession(ctx context.Context, session *UploadSession) error {
 	if session == nil || session.ID == "" {
 		return blobkit.ErrInvalidID

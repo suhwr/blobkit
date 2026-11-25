@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -29,10 +30,58 @@ type Client struct {
 	observer          Observer
 	cache             Cache
 	sf                singleflightGroup
+	resolveSF         singleflightGroup
+	cacheEpoch        atomic.Uint64
 
 	sessionsMu   sync.RWMutex
 	sessions     map[string]*UploadSession
 	sessionLocks sync.Map
+}
+
+func (c *Client) evictCache(keys ...string) {
+	c.cacheEpoch.Add(1)
+	if c.cache == nil {
+		return
+	}
+	for _, k := range keys {
+		if k != "" {
+			c.cache.Delete(k)
+		}
+	}
+}
+
+func recordToObject(rec *Record) *Object {
+	if rec == nil {
+		return nil
+	}
+	return &Object{
+		ID:               rec.ObjectID,
+		Namespace:        rec.Namespace,
+		OwnerID:          rec.OwnerID,
+		Key:              rec.Key,
+		Bucket:           rec.Bucket,
+		Provider:         rec.Provider,
+		ContentType:      rec.MIMEType,
+		Size:             rec.Size,
+		ChecksumSHA256:   rec.ChecksumSHA256,
+		ETag:             rec.ETag,
+		OriginalFilename: rec.OriginalFilename,
+		Visibility:       rec.Visibility,
+		Status:           rec.Status,
+		Metadata:         cloneMetadata(rec.Metadata),
+		RetentionUntil:   rec.RetentionUntil,
+		ExpiresAt:        rec.ExpiresAt,
+		LegalHold:        rec.LegalHold,
+		ClientChecksum:   rec.ClientChecksum,
+		CreatedAt:        rec.CreatedAt,
+		UpdatedAt:        rec.UpdatedAt,
+		DeletedAt:        rec.DeletedAt,
+	}
+}
+
+type resolvedTarget struct {
+	key      string
+	provider string
 }
 
 func (c *Client) getSessionLock(sessionID string) *sync.Mutex {
@@ -356,10 +405,7 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		}
 	}
 
-	if c.cache != nil {
-		c.cache.Delete(savedObj.Key)
-		c.cache.Delete(savedObj.ID)
-	}
+	c.evictCache(savedObj.Key, savedObj.ID, opts.Key)
 	c.observer.OnBytesTransferred(OpPut, savedObj.Size)
 
 	return savedObj, nil
@@ -428,9 +474,11 @@ func (c *Client) Head(ctx context.Context, target string) (obj *Object, err erro
 				return cached, nil
 			}
 
+			epochBefore := c.cacheEpoch.Load()
+
 			key, providerName, resErr := c.resolveTarget(ctx, target)
 			if resErr != nil {
-				if errors.Is(resErr, ErrObjectNotFound) {
+				if errors.Is(resErr, ErrObjectNotFound) && c.cacheEpoch.Load() == epochBefore {
 					c.cache.SetNegative(target, 30*time.Second)
 				}
 				return nil, resErr
@@ -448,7 +496,7 @@ func (c *Client) Head(ctx context.Context, target string) (obj *Object, err erro
 			obj, headErr := driver.Head(ctx, key)
 			if headErr != nil {
 				c.router.ReportFailure(driver.Name(), headErr)
-				if errors.Is(headErr, ErrObjectNotFound) {
+				if errors.Is(headErr, ErrObjectNotFound) && c.cacheEpoch.Load() == epochBefore {
 					c.cache.SetNegative(target, 30*time.Second)
 					c.cache.SetNegative(key, 30*time.Second)
 				}
@@ -477,9 +525,11 @@ func (c *Client) Head(ctx context.Context, target string) (obj *Object, err erro
 				}
 			}
 
-			c.cache.Set(target, obj, 5*time.Minute)
-			if target != key {
-				c.cache.Set(key, obj, 5*time.Minute)
+			if c.cacheEpoch.Load() == epochBefore {
+				c.cache.Set(target, obj, 5*time.Minute)
+				if target != key {
+					c.cache.Set(key, obj, 5*time.Minute)
+				}
 			}
 
 			return obj, nil
@@ -597,24 +647,12 @@ func (c *Client) Delete(ctx context.Context, target string) (err error) {
 			regErr = c.registry.UpdateStatus(ctx, target, StateDeleted)
 		}
 		if regErr != nil {
-			if c.cache != nil {
-				c.cache.Delete(target)
-				c.cache.Delete(key)
-				if recID != "" {
-					c.cache.Delete(recID)
-				}
-			}
+			c.evictCache(target, key, recID)
 			return WrapError("registry_update_status", key, driver.Name(), regErr)
 		}
 	}
 
-	if c.cache != nil {
-		c.cache.Delete(target)
-		c.cache.Delete(key)
-		if recID != "" {
-			c.cache.Delete(recID)
-		}
-	}
+	c.evictCache(target, key, recID)
 
 	return nil
 }
@@ -722,14 +760,14 @@ func (c *Client) DeleteBatch(ctx context.Context, targets []string) (deleted []s
 			}
 		}
 
-		if c.cache != nil {
+		if len(items) > 0 {
+			evictKeys := make([]string, 0, len(items)*3)
 			for _, item := range items {
 				if delSet[item.key] {
-					c.cache.Delete(item.target)
-					c.cache.Delete(item.key)
-					c.cache.Delete(item.objectID)
+					evictKeys = append(evictKeys, item.target, item.key, item.objectID)
 				}
 			}
+			c.evictCache(evictKeys...)
 		}
 
 		if dErr != nil {
@@ -778,14 +816,7 @@ func (c *Client) Rename(ctx context.Context, target string, newFilename string) 
 		if err := c.registry.UpdateFilename(ctx, objID, clean); err != nil {
 			return WrapError("rename", target, "", err)
 		}
-		if c.cache != nil {
-			c.cache.Delete(target)
-			c.cache.Delete(cleanKey)
-			c.cache.Delete(objID)
-			if keyToEvict != "" {
-				c.cache.Delete(keyToEvict)
-			}
-		}
+		c.evictCache(target, cleanKey, objID, keyToEvict)
 		return nil
 	}
 	return ErrUnsupportedOperation
@@ -809,14 +840,7 @@ func (c *Client) UpdateMetadata(ctx context.Context, target string, metadata map
 	if err := c.registry.UpdateMetadata(ctx, objID, metadata); err != nil {
 		return WrapError("update_metadata", objID, "", err)
 	}
-	if c.cache != nil {
-		c.cache.Delete(target)
-		c.cache.Delete(cleanKey)
-		c.cache.Delete(objID)
-		if keyToEvict != "" {
-			c.cache.Delete(keyToEvict)
-		}
-	}
+	c.evictCache(target, cleanKey, objID, keyToEvict)
 	return nil
 }
 
@@ -839,14 +863,7 @@ func (c *Client) BatchUpdateMetadata(ctx context.Context, updates map[string]map
 		if err := c.registry.UpdateMetadata(ctx, objID, meta); err != nil {
 			return WrapError("batch_update_metadata", objID, "", err)
 		}
-		if c.cache != nil {
-			c.cache.Delete(id)
-			c.cache.Delete(cleanKey)
-			c.cache.Delete(objID)
-			if keyToEvict != "" {
-				c.cache.Delete(keyToEvict)
-			}
-		}
+		c.evictCache(id, cleanKey, objID, keyToEvict)
 	}
 	return nil
 }
@@ -1031,8 +1048,14 @@ func (c *Client) Copy(ctx context.Context, srcTarget string, dstOpts PutOptions)
 			}
 		}
 		if c.cache != nil {
+			if copiedObj.Status == "" {
+				copiedObj.Status = StateCommitted
+			}
+			c.evictCache(copiedObj.ID, copiedObj.Key)
 			c.cache.Set(copiedObj.ID, copiedObj, 0)
 			c.cache.Set(copiedObj.Key, copiedObj, 0)
+		} else {
+			c.cacheEpoch.Add(1)
 		}
 		return copiedObj, nil
 	}
@@ -1369,8 +1392,98 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 		cleanTarget = strings.TrimPrefix(cleanTarget, "blobkit:")
 	}
 
-	// If registry is configured, check if target matches a logical ObjectID
+	// If registry is configured, check L1 cache (for active committed targets) then registry.
 	if c.registry != nil {
+		cleanKey := strings.TrimLeft(cleanTarget, "/")
+
+		if !allowDeleted && c.cache != nil {
+			if c.cache.IsNegative(cleanTarget) {
+				return "", "", WrapError("resolve_target", cleanTarget, "", ErrObjectNotFound)
+			}
+			if cached, ok := c.cache.Get(cleanTarget); ok && cached != nil && cached.Key != "" {
+				if cached.Status == "" || cached.Status == StateCommitted {
+					return cached.Key, cached.Provider, nil
+				}
+				return "", "", WrapError("resolve_target", cleanTarget, cached.Provider, ErrObjectNotFound)
+			}
+			if cleanKey != "" && cleanKey != cleanTarget {
+				if cached, ok := c.cache.Get(cleanKey); ok && cached != nil && cached.Key != "" {
+					if cached.Status == "" || cached.Status == StateCommitted {
+						return cached.Key, cached.Provider, nil
+					}
+					return "", "", WrapError("resolve_target", cleanKey, cached.Provider, ErrObjectNotFound)
+				}
+			}
+
+			val, sfErr := c.resolveSF.Do(cleanTarget, func() (any, error) {
+				if c.cache.IsNegative(cleanTarget) {
+					return nil, WrapError("resolve_target", cleanTarget, "", ErrObjectNotFound)
+				}
+				if cached, ok := c.cache.Get(cleanTarget); ok && cached != nil && cached.Key != "" {
+					if cached.Status == "" || cached.Status == StateCommitted {
+						return resolvedTarget{key: cached.Key, provider: cached.Provider}, nil
+					}
+					return nil, WrapError("resolve_target", cleanTarget, cached.Provider, ErrObjectNotFound)
+				}
+
+				epochBefore := c.cacheEpoch.Load()
+
+				rec, err := c.registry.GetByID(ctx, cleanTarget)
+				if err == nil && rec != nil {
+					if rec.Status == StateCommitted {
+						if c.cacheEpoch.Load() == epochBefore {
+							obj := recordToObject(rec)
+							if rec.ObjectID != "" {
+								c.cache.Set(rec.ObjectID, obj, 5*time.Minute)
+							}
+							if rec.Key != "" {
+								c.cache.Set(rec.Key, obj, 5*time.Minute)
+							}
+							if cleanTarget != rec.ObjectID && cleanTarget != rec.Key {
+								c.cache.Set(cleanTarget, obj, 5*time.Minute)
+							}
+						}
+						return resolvedTarget{key: rec.Key, provider: rec.Provider}, nil
+					}
+					return nil, WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound)
+				}
+
+				recByKey, errByKey := c.registry.GetByKey(ctx, cleanKey)
+				if errByKey == nil && recByKey != nil {
+					if recByKey.Status == StateCommitted {
+						if c.cacheEpoch.Load() == epochBefore {
+							obj := recordToObject(recByKey)
+							if recByKey.ObjectID != "" {
+								c.cache.Set(recByKey.ObjectID, obj, 5*time.Minute)
+							}
+							if recByKey.Key != "" {
+								c.cache.Set(recByKey.Key, obj, 5*time.Minute)
+							}
+							if cleanTarget != recByKey.ObjectID && cleanTarget != recByKey.Key {
+								c.cache.Set(cleanTarget, obj, 5*time.Minute)
+							}
+						}
+						return resolvedTarget{key: recByKey.Key, provider: recByKey.Provider}, nil
+					}
+					return nil, WrapError("resolve_target", cleanKey, recByKey.Provider, ErrObjectNotFound)
+				}
+
+				if _, parseErr := uuid.Parse(cleanTarget); parseErr == nil {
+					if c.cacheEpoch.Load() == epochBefore {
+						c.cache.SetNegative(cleanTarget, 30*time.Second)
+					}
+					return nil, WrapError("resolve_target", cleanTarget, "", ErrObjectNotFound)
+				}
+
+				return resolvedTarget{key: cleanKey, provider: ""}, nil
+			})
+			if sfErr != nil {
+				return "", "", sfErr
+			}
+			rt := val.(resolvedTarget)
+			return rt.key, rt.provider, nil
+		}
+
 		rec, err := c.registry.GetByID(ctx, cleanTarget)
 		if err == nil && rec != nil {
 			if rec.Status == StateCommitted || (allowDeleted && (rec.Status == StateDeleted || rec.Status == StateAborted)) {
@@ -1379,7 +1492,6 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 			return "", "", WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound)
 		}
 
-		cleanKey := strings.TrimLeft(cleanTarget, "/")
 		recByKey, errByKey := c.registry.GetByKey(ctx, cleanKey)
 		if errByKey == nil && recByKey != nil {
 			if recByKey.Status == StateCommitted || (allowDeleted && (recByKey.Status == StateDeleted || recByKey.Status == StateAborted)) {
@@ -1418,6 +1530,7 @@ func (c *Client) abortRegistry(ctx context.Context, objectID string) {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = c.registry.UpdateStatus(cleanupCtx, objectID, StateAborted)
+		c.evictCache(objectID)
 	}
 }
 
@@ -1457,10 +1570,7 @@ func (c *Client) SoftDelete(ctx context.Context, target string) error {
 		return WrapError("soft_delete", rec.ObjectID, rec.Provider, err)
 	}
 
-	if c.cache != nil {
-		c.cache.Delete(rec.ObjectID)
-		c.cache.Delete(rec.Key)
-	}
+	c.evictCache(target, rec.ObjectID, rec.Key)
 	return nil
 }
 
@@ -1519,10 +1629,7 @@ func (c *Client) Restore(ctx context.Context, target string) error {
 		return WrapError("restore", rec.ObjectID, rec.Provider, err)
 	}
 
-	if c.cache != nil {
-		c.cache.Delete(rec.ObjectID)
-		c.cache.Delete(rec.Key)
-	}
+	c.evictCache(target, rec.ObjectID, rec.Key)
 	return nil
 }
 
@@ -1585,9 +1692,10 @@ func (c *Client) PermanentDelete(ctx context.Context, target string) error {
 		}
 	}
 
-	if c.cache != nil {
-		c.cache.Delete(target)
-		c.cache.Delete(key)
+	if rec != nil {
+		c.evictCache(target, key, rec.ObjectID)
+	} else {
+		c.evictCache(target, key)
 	}
 	return nil
 }
@@ -1624,7 +1732,7 @@ func (c *Client) findRecordIncludingDeleted(ctx context.Context, target, key str
 
 // PermanentDeleteBatch removes multiple objects in bulk by grouping them by provider
 // and invoking PermanentDeleter.PermanentDeleteBatch (falling back to Driver.DeleteBatch),
-// with automatic metadata cleanup and cache eviction.
+// with automatic batched metadata cleanup (guarding against concurrent Restore) and cache eviction.
 func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]string, error) {
 	if len(targets) == 0 {
 		return nil, nil
@@ -1639,60 +1747,157 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 	}()
 
 	type itemMeta struct {
-		target   string
-		key      string
-		objectID string
-		driver   Driver
+		target            string
+		key               string
+		objectID          string
+		driver            Driver
+		hasRec            bool
+		guardNotCommitted bool
 	}
 
 	byDriver := make(map[string][]itemMeta)
 	var errs []error
+	now := time.Now().UTC()
 
-	for _, target := range targets {
-		key, providerName, resErr := c.resolveTargetWithDeleted(ctx, target, true)
-		if resErr != nil {
-			errs = append(errs, resErr)
-			continue
+	blStore, hasBatch := c.registry.(BatchLookupStore)
+	if hasBatch {
+		cleanTargets := make([]string, len(targets))
+		for i, target := range targets {
+			clean := strings.TrimSpace(target)
+			if strings.HasPrefix(clean, "blobkit:") && !strings.HasPrefix(clean, "blobkit://") {
+				clean = strings.TrimPrefix(clean, "blobkit:")
+			}
+			cleanTargets[i] = clean
 		}
 
-		objID := target
-		var namespace string
-		if c.registry != nil {
-			rec := c.findRecordIncludingDeleted(ctx, target, key)
-			if rec != nil {
-				objID = rec.ObjectID
-				namespace = rec.Namespace
-				if providerName == "" {
-					providerName = rec.Provider
+		recs, batchErr := blStore.GetByIDsIncludingDeleted(ctx, cleanTargets)
+		if batchErr != nil {
+			errs = append(errs, WrapError("permanent_delete_batch_lookup", "", "", batchErr))
+		}
+		recMap := make(map[string]*Record, len(recs))
+		for i := range recs {
+			r := &recs[i]
+			recMap[r.ObjectID] = r
+		}
+
+		for i, target := range targets {
+			cleanTarget := cleanTargets[i]
+			if cleanTarget == "" {
+				errs = append(errs, ErrInvalidKey)
+				continue
+			}
+
+			rec := recMap[cleanTarget]
+			if rec == nil {
+				cleanKey := strings.TrimLeft(cleanTarget, "/")
+				if _, parseErr := uuid.Parse(cleanTarget); parseErr != nil {
+					rec = c.findRecordIncludingDeleted(ctx, target, cleanKey)
 				}
-				if rec.LegalHold {
-					errs = append(errs, WrapError("permanent_delete_batch", key, providerName, ErrObjectLocked))
-					continue
-				}
-				if rec.RetentionUntil != nil && rec.RetentionUntil.After(time.Now().UTC()) {
-					errs = append(errs, WrapError("permanent_delete_batch", key, providerName, ErrObjectLocked))
+				if rec == nil {
+					if _, parseErr := uuid.Parse(cleanTarget); parseErr == nil {
+						errs = append(errs, WrapError("resolve_target", cleanTarget, "", ErrObjectNotFound))
+						continue
+					}
+					driver, rErr := c.router.Select(ctx, RouteContext{
+						Op:  OpPermanentDelete,
+						Key: cleanKey,
+					})
+					if rErr != nil {
+						errs = append(errs, WrapError("route_driver", cleanKey, "", rErr))
+						continue
+					}
+					byDriver[driver.Name()] = append(byDriver[driver.Name()], itemMeta{
+						target:   target,
+						key:      cleanKey,
+						objectID: "",
+						driver:   driver,
+					})
 					continue
 				}
 			}
-		}
 
-		driver, rErr := c.router.Select(ctx, RouteContext{
-			Op:             OpPermanentDelete,
-			Key:            key,
-			Namespace:      namespace,
-			ForcedProvider: providerName,
-		})
-		if rErr != nil {
-			errs = append(errs, WrapError("route_driver", key, providerName, rErr))
-			continue
-		}
+			if rec.Status != StateCommitted && rec.Status != StateDeleted && rec.Status != StateAborted {
+				errs = append(errs, WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound))
+				continue
+			}
+			if rec.LegalHold || (rec.RetentionUntil != nil && rec.RetentionUntil.After(now)) {
+				errs = append(errs, WrapError("permanent_delete_batch", rec.Key, rec.Provider, ErrObjectLocked))
+				continue
+			}
 
-		byDriver[driver.Name()] = append(byDriver[driver.Name()], itemMeta{
-			target:   target,
-			key:      key,
-			objectID: objID,
-			driver:   driver,
-		})
+			driver, rErr := c.router.Select(ctx, RouteContext{
+				Op:             OpPermanentDelete,
+				Key:            rec.Key,
+				Namespace:      rec.Namespace,
+				ForcedProvider: rec.Provider,
+			})
+			if rErr != nil {
+				errs = append(errs, WrapError("route_driver", rec.Key, rec.Provider, rErr))
+				continue
+			}
+
+			byDriver[driver.Name()] = append(byDriver[driver.Name()], itemMeta{
+				target:            target,
+				key:               rec.Key,
+				objectID:          rec.ObjectID,
+				driver:            driver,
+				hasRec:            true,
+				guardNotCommitted: rec.Status != StateCommitted,
+			})
+		}
+	} else {
+		for _, target := range targets {
+			key, providerName, resErr := c.resolveTargetWithDeleted(ctx, target, true)
+			if resErr != nil {
+				errs = append(errs, resErr)
+				continue
+			}
+
+			objID := target
+			var namespace string
+			hasRec := false
+			guardNotCommitted := false
+			if c.registry != nil {
+				rec := c.findRecordIncludingDeleted(ctx, target, key)
+				if rec != nil {
+					hasRec = true
+					guardNotCommitted = rec.Status != StateCommitted
+					objID = rec.ObjectID
+					namespace = rec.Namespace
+					if providerName == "" {
+						providerName = rec.Provider
+					}
+					if rec.LegalHold {
+						errs = append(errs, WrapError("permanent_delete_batch", key, providerName, ErrObjectLocked))
+						continue
+					}
+					if rec.RetentionUntil != nil && rec.RetentionUntil.After(now) {
+						errs = append(errs, WrapError("permanent_delete_batch", key, providerName, ErrObjectLocked))
+						continue
+					}
+				}
+			}
+
+			driver, rErr := c.router.Select(ctx, RouteContext{
+				Op:             OpPermanentDelete,
+				Key:            key,
+				Namespace:      namespace,
+				ForcedProvider: providerName,
+			})
+			if rErr != nil {
+				errs = append(errs, WrapError("route_driver", key, providerName, rErr))
+				continue
+			}
+
+			byDriver[driver.Name()] = append(byDriver[driver.Name()], itemMeta{
+				target:            target,
+				key:               key,
+				objectID:          objID,
+				driver:            driver,
+				hasRec:            hasRec,
+				guardNotCommitted: guardNotCommitted,
+			})
+		}
 	}
 
 	for provName, items := range byDriver {
@@ -1716,24 +1921,40 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 			c.router.ReportSuccess(driver.Name())
 		}
 
+		var (
+			onlyNotCommittedIDs []string
+			committedIDs        []string
+			evictKeys           []string
+		)
 		for _, delKey := range deletedKeys {
 			it, ok := itemByKey[delKey]
 			if !ok {
 				continue
 			}
 			allDeleted = append(allDeleted, it.target)
-			if c.registry != nil && it.objectID != "" {
-				if hErr := c.registry.HardDelete(ctx, it.objectID); hErr != nil && !IsNotFound(hErr) {
-					errs = append(errs, WrapError("permanent_delete_batch_registry", it.key, provName, hErr))
+			evictKeys = append(evictKeys, it.target, delKey, it.objectID)
+
+			if c.registry != nil && it.hasRec && it.objectID != "" {
+				if hasBatch {
+					if it.guardNotCommitted {
+						onlyNotCommittedIDs = append(onlyNotCommittedIDs, it.objectID)
+					} else {
+						committedIDs = append(committedIDs, it.objectID)
+					}
+				} else {
+					if hErr := c.registry.HardDelete(ctx, it.objectID); hErr != nil && !IsNotFound(hErr) {
+						errs = append(errs, WrapError("permanent_delete_batch_registry", it.key, provName, hErr))
+					}
 				}
 			}
-			if c.cache != nil {
-				c.cache.Delete(it.target)
-				c.cache.Delete(delKey)
-				if it.objectID != "" {
-					c.cache.Delete(it.objectID)
-				}
+		}
+		if hasBatch && (len(onlyNotCommittedIDs) > 0 || len(committedIDs) > 0) {
+			if _, hErr := blStore.HardDeleteBatchConditionally(ctx, onlyNotCommittedIDs, committedIDs); hErr != nil {
+				errs = append(errs, WrapError("permanent_delete_batch_registry", "", provName, hErr))
 			}
+		}
+		if len(evictKeys) > 0 {
+			c.evictCache(evictKeys...)
 		}
 	}
 
@@ -2183,10 +2404,7 @@ func (c *Client) CommitResumableUpload(ctx context.Context, sessionID string) (*
 	session.Status = SessionCommitted
 	_ = c.saveSession(ctx, session)
 
-	if c.cache != nil {
-		c.cache.Delete(completedObj.ID)
-		c.cache.Delete(completedObj.Key)
-	}
+	c.evictCache(completedObj.ID, completedObj.Key)
 
 	c.sessionLocks.Delete(sessionID)
 
