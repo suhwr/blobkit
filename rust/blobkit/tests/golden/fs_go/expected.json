@@ -1,0 +1,31 @@
+[
+  {
+    "key": "groups/2026/01/02/01934b6e-7c3a-7d2e-9f10-aabbccddeeff.webp",
+    "id": "01934b6e-7c3a-7d2e-9f10-aabbccddeeff",
+    "size": 12,
+    "content_type": "image/webp",
+    "etag": "\"a7ba4a6c3c8b91d015e876dd594753ff\"",
+    "checksum_sha256": "156e4511ee1f6999ec1a06023a4b14b9a2380637c201d6719da2ed546deaab0c",
+    "metadata": {
+      "source": "sticker"
+    }
+  },
+  {
+    "key": "users/a b/ü.txt",
+    "id": "",
+    "size": 5,
+    "content_type": "text/plain; charset=utf-8",
+    "etag": "\"5d41402abc4b2a76b9719d911017c592\"",
+    "checksum_sha256": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "metadata": null
+  },
+  {
+    "key": "empty.bin",
+    "id": "",
+    "size": 0,
+    "content_type": "application/octet-stream",
+    "etag": "\"d41d8cd98f00b204e9800998ecf8427e\"",
+    "checksum_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "metadata": null
+  }
+]

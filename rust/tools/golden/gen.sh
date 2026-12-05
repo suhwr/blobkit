@@ -9,3 +9,8 @@ printf '{"Replace":{"%s":"%s"}}' "$root/zz_key_golden_test.go" "$here/zz_key_gol
 cd "$root"
 KEYS_IN="$here/keys.json" KEYS_OUT="$here/../../blobkit/tests/golden/keys.json" \
   nice -n 19 go test -p 1 -overlay "$tmp/overlay.json" -run '^TestZZKeyGolden$' -count=1 . 
+
+# fs driver fixture: Go writes a tree with sidecars; Rust must read it the same way.
+printf '{"Replace":{"%s":"%s"}}' "$root/provider/fs/zz_fs_golden_test.go" "$here/zz_fs_golden_test.go" > "$tmp/overlay_fs.json"
+FS_OUT="$here/../../blobkit/tests/golden/fs_go" \
+  nice -n 19 go test -p 1 -overlay "$tmp/overlay_fs.json" -run '^TestZZFsGolden$' -count=1 ./provider/fs

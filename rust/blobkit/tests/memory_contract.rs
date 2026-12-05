@@ -1,4 +1,5 @@
 //! The memory driver passes the full contract suite (Go `provider/memory/driver_test.go`).
+#![allow(clippy::unwrap_used)]
 
 use blobkit::provider::memory::{Config, MemoryDriver};
 use blobkit::testutil::{ContractOptions, run_driver_contract};

@@ -25,8 +25,9 @@ Build and test (throttled; production services share the host):
 | `Driver` contract (`driver.rs`) | done | — |
 | Memory driver (`provider/memory.rs`) | done | `tests/memory_contract.rs`: 13/13 contracts |
 | Contract suite (`testutil.rs`, port of `testutil/contract.go`) | done | — |
+| fs driver (`provider/fs.rs`): same on-disk layout, sidecars, staging, symlink guard | done | `tests/fs_contract.rs` (13/13 with and without sidecars, no temp leftovers, symlink escape), `tests/fs_go_compat.rs` (reads a Go-written tree; writes byte-identical files and identical sidecar fields) |
 | Error message sanitization (`SanitizeErrorMessage`) | todo | |
-| fs driver, then s3, SQL registry, key generators, lifecycle, gdrive, others | todo | |
+| s3, SQL registry, key generators, lifecycle, gdrive, others | todo | |
 
 Differences from Go, on purpose:
 
@@ -34,5 +35,6 @@ Differences from Go, on purpose:
   contract checks that a dropped `put` leaves no object.
 - Memory driver `list` with a cursor at or past the last key returns an empty page (Go restarts
   from the first key).
+- fs `list` also resumes strictly after the cursor; fs `DeleteBatch` deletes sequentially (Go uses 16 goroutines; same result).
 - `ResolvePayload`'s `Len()` sniffing and 1-byte peek don't exist: callers state the size in
   `PutOptions`; unknown sizes are read to the end.
