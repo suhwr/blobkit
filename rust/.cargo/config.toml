@@ -1,0 +1,3 @@
+# The host also runs production Go services: keep builds light.
+[build]
+jobs = 2
