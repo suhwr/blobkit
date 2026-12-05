@@ -1,0 +1,232 @@
+[
+  {
+    "key": "a.txt",
+    "result": "ok",
+    "escaped": "a.txt"
+  },
+  {
+    "key": "groups/2026/01/02/0190-x.webp",
+    "result": "ok",
+    "escaped": "groups/2026/01/02/0190-x.webp"
+  },
+  {
+    "key": "a%20b",
+    "result": "ok",
+    "escaped": "a%2520b"
+  },
+  {
+    "key": "dir/.hidden",
+    "result": "ok",
+    "escaped": "dir/.hidden"
+  },
+  {
+    "key": "x..y",
+    "result": "ok",
+    "escaped": "x..y"
+  },
+  {
+    "key": "a/%2Fb",
+    "result": "ok",
+    "escaped": "a/%252Fb"
+  },
+  {
+    "key": "%ff",
+    "result": "ok",
+    "escaped": "%25ff"
+  },
+  {
+    "key": "",
+    "result": "invalid_key",
+    "escaped": ""
+  },
+  {
+    "key": "   ",
+    "result": "invalid_key",
+    "escaped": "%20%20%20"
+  },
+  {
+    "key": "../secret.txt",
+    "result": "security_violation",
+    "escaped": "../secret.txt"
+  },
+  {
+    "key": "../../etc/passwd",
+    "result": "security_violation",
+    "escaped": "../../etc/passwd"
+  },
+  {
+    "key": "/root/file.txt",
+    "result": "security_violation",
+    "escaped": "root/file.txt"
+  },
+  {
+    "key": "contract/../../escape.txt",
+    "result": "security_violation",
+    "escaped": "contract/../../escape.txt"
+  },
+  {
+    "key": "\\x",
+    "result": "security_violation",
+    "escaped": "%5Cx"
+  },
+  {
+    "key": "a\\..\\b",
+    "result": "security_violation",
+    "escaped": "a%5C..%5Cb"
+  },
+  {
+    "key": "a\nb",
+    "result": "security_violation",
+    "escaped": "a%0Ab"
+  },
+  {
+    "key": "a‮b",
+    "result": "security_violation",
+    "escaped": "a%E2%80%AEb"
+  },
+  {
+    "key": "a／b",
+    "result": "security_violation",
+    "escaped": "a%EF%BC%8Fb"
+  },
+  {
+    "key": "a。b",
+    "result": "security_violation",
+    "escaped": "a%E3%80%82b"
+  },
+  {
+    "key": "%2e%2e/x",
+    "result": "security_violation",
+    "escaped": "%252e%252e/x"
+  },
+  {
+    "key": "%252e%252e/x",
+    "result": "security_violation",
+    "escaped": "%25252e%25252e/x"
+  },
+  {
+    "key": "%25252e%25252e/x",
+    "result": "security_violation",
+    "escaped": "%2525252e%2525252e/x"
+  },
+  {
+    "key": "%2525252e%2525252e/x",
+    "result": "ok",
+    "escaped": "%252525252e%252525252e/x"
+  },
+  {
+    "key": "%zz",
+    "result": "security_violation",
+    "escaped": "%25zz"
+  },
+  {
+    "key": "a%",
+    "result": "security_violation",
+    "escaped": "a%25"
+  },
+  {
+    "key": "a%2",
+    "result": "security_violation",
+    "escaped": "a%252"
+  },
+  {
+    "key": "a/%00",
+    "result": "security_violation",
+    "escaped": "a/%2500"
+  },
+  {
+    "key": "a/%2F%2Fb",
+    "result": "ok",
+    "escaped": "a/%252F%252Fb"
+  },
+  {
+    "key": "%2Fx",
+    "result": "security_violation",
+    "escaped": "%252Fx"
+  },
+  {
+    "key": "%5Cx",
+    "result": "security_violation",
+    "escaped": "%255Cx"
+  },
+  {
+    "key": "a/ .. /b",
+    "result": "security_violation",
+    "escaped": "a/%20..%20/b"
+  },
+  {
+    "key": "a/./b",
+    "result": "security_violation",
+    "escaped": "a/./b"
+  },
+  {
+    "key": "./a",
+    "result": "security_violation",
+    "escaped": "./a"
+  },
+  {
+    "key": "a/.",
+    "result": "security_violation",
+    "escaped": "a/."
+  },
+  {
+    "key": "..",
+    "result": "security_violation",
+    "escaped": ".."
+  },
+  {
+    "key": "ab",
+    "result": "security_violation",
+    "escaped": "a%7Fb"
+  },
+  {
+    "key": "a\tb",
+    "result": "security_violation",
+    "escaped": "a%09b"
+  },
+  {
+    "key": "ünïcödé/ファイル.png",
+    "result": "ok",
+    "escaped": "%C3%BCn%C3%AFc%C3%B6d%C3%A9/%E3%83%95%E3%82%A1%E3%82%A4%E3%83%AB.png"
+  },
+  {
+    "key": "a/%E2%80%AEb",
+    "result": "ok",
+    "escaped": "a/%25E2%2580%25AEb"
+  },
+  {
+    "key": "a//b",
+    "result": "ok",
+    "escaped": "a//b"
+  },
+  {
+    "key": "a/b/",
+    "result": "ok",
+    "escaped": "a/b/"
+  },
+  {
+    "key": "x%2e%2e",
+    "result": "ok",
+    "escaped": "x%252e%252e"
+  },
+  {
+    "key": "%2e",
+    "result": "security_violation",
+    "escaped": "%252e"
+  },
+  {
+    "key": "a/%2e%2e%2fb",
+    "result": "security_violation",
+    "escaped": "a/%252e%252e%252fb"
+  },
+  {
+    "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "result": "ok",
+    "escaped": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+    "key": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "result": "invalid_key",
+    "escaped": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  }
+]

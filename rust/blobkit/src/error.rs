@@ -169,3 +169,70 @@ mod tests {
         assert!(!is_transient(&Error::new(Kind::Other, "weird")));
     }
 }
+
+impl Error {
+    /// Go `WrapError(op, key, provider, err)`: `blobkit: <op> key=<key>: [provider=<p>] <msg>`,
+    /// keeping the kind (Go keeps the sentinel reachable through `errors.Is`).
+    pub fn wrap(op: &str, key: &str, provider: &str, err: impl Into<Error>) -> Self {
+        let err = err.into();
+        let mut b = String::from("blobkit: ");
+        if !op.is_empty() {
+            b.push_str(op);
+            b.push(' ');
+        }
+        if !key.is_empty() {
+            b.push_str("key=");
+            b.push_str(key);
+            b.push_str(": ");
+        }
+        if !provider.is_empty() {
+            b.push_str("[provider=");
+            b.push_str(provider);
+            b.push_str("] ");
+        }
+        b.push_str(&err.message);
+        Self {
+            kind: err.kind,
+            message: b,
+        }
+    }
+
+    /// Is this error of `kind` (Go `errors.Is(err, sentinel)`)?
+    pub fn is(&self, kind: Kind) -> bool {
+        self.kind == kind
+    }
+}
+
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        // A SizeReader mismatch travels through io as `Other` carrying our Kind.
+        if let Some(k) = e.get_ref().and_then(|i| i.downcast_ref::<KindBox>()) {
+            return k.0.into();
+        }
+        let kind = match e.kind() {
+            std::io::ErrorKind::NotFound => Kind::ObjectNotFound,
+            std::io::ErrorKind::PermissionDenied => Kind::PermissionDenied,
+            std::io::ErrorKind::TimedOut => Kind::DeadlineExceeded,
+            _ => Kind::Other,
+        };
+        Self::new(kind, e.to_string())
+    }
+}
+
+/// Carries a [`Kind`] through `std::io::Error`.
+#[derive(Debug)]
+pub(crate) struct KindBox(pub Kind);
+
+impl std::fmt::Display for KindBox {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl std::error::Error for KindBox {}
+
+pub(crate) fn io_kind(kind: Kind) -> std::io::Error {
+    std::io::Error::other(KindBox(kind))
+}
+
+pub type Result<T, E = Error> = std::result::Result<T, E>;
