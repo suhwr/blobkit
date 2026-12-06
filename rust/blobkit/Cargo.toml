@@ -8,13 +8,15 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-default = ["fs", "testutil"]
+default = ["fs", "sql", "testutil"]
 fs = ["dep:blobkit-fs"]
+sql = ["dep:blobkit-sql"]
 testutil = ["dep:blobkit-testutil"]
 
 [dependencies]
 blobkit-core.workspace = true
 blobkit-fs = { workspace = true, optional = true }
+blobkit-sql = { workspace = true, optional = true }
 blobkit-testutil = { workspace = true, optional = true }
 
 [dev-dependencies]

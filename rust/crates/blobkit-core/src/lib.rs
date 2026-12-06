@@ -20,6 +20,7 @@ pub mod pipeline;
 pub mod policy;
 pub mod preconditions;
 pub mod provider;
+pub mod registry;
 pub mod secret;
 pub mod seeker;
 pub mod singleflight;
@@ -53,6 +54,9 @@ pub use observer::{
 pub use pipeline::{InspectOptions, InspectingBody, InspectionHandle, InspectionSummary};
 pub use policy::{
     DEFAULT_MAX_FILENAME_LENGTH, Policy, ValidationInput, sanitize_filename, sanitize_header,
+};
+pub use registry::{
+    Filter, MemoryRegistry, MetadataStore, Record, SessionState, UploadSession,
 };
 pub use secret::SecretString;
 pub use seeker::RangeSeeker;

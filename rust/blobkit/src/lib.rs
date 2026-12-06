@@ -14,3 +14,10 @@ pub mod provider {
     #[cfg(feature = "fs")]
     pub use blobkit_fs as fs;
 }
+
+/// Metadata registry implementations.
+pub mod store {
+    pub use blobkit_core::registry::MemoryRegistry;
+    #[cfg(feature = "sql")]
+    pub use blobkit_sql as sql;
+}
