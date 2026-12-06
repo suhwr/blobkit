@@ -20,6 +20,7 @@ blobkit-sql = { workspace = true, optional = true }
 blobkit-testutil = { workspace = true, optional = true }
 
 [dev-dependencies]
+async-trait.workspace = true
 blobkit-testutil.workspace = true
 chrono.workspace = true
 hex.workspace = true

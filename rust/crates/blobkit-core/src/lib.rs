@@ -6,12 +6,15 @@
 //! observability, byte-range seeking, middleware, hardened XML parsing, the `Driver` contract,
 //! and the reference in-memory driver.
 
+pub mod bucket;
 pub mod cache;
+pub mod client;
 pub mod driver;
 pub mod error;
 pub mod key;
 pub mod keyed_mutex;
 pub mod keygen;
+pub mod lifecycle;
 pub mod middleware;
 pub mod mime;
 pub mod object;
@@ -21,6 +24,7 @@ pub mod policy;
 pub mod preconditions;
 pub mod provider;
 pub mod registry;
+pub mod router;
 pub mod secret;
 pub mod seeker;
 pub mod singleflight;
@@ -29,7 +33,12 @@ pub mod types;
 pub mod url;
 pub mod xml;
 
+pub use bucket::Bucket;
 pub use cache::{Cache, EpochFencedCache, LruCache};
+pub use client::{
+    BatchDeleteOutcome, Client, ClientBuilder, DEFAULT_CACHE_TTL, DEFAULT_NEGATIVE_CACHE_TTL,
+    ReconciliationReport,
+};
 pub use driver::{Driver, PermanentDeleter};
 pub use error::{
     Error, Kind, Result, RetryClass, format_error, is_not_found, is_permanent,
@@ -41,6 +50,9 @@ pub use keyed_mutex::{KeyedMutex, KeyedMutexGuard};
 pub use keygen::{
     DatePrefixGenerator, FnGenerator, HashShardedGenerator, KeyGenerator, KeyInput,
     UuidV7Generator, new_object_id, normalize_extension, sanitize_key_path,
+};
+pub use lifecycle::{
+    DistributedLocker, LeaseGuard, OnSweepCallback, SweepResult, Sweeper, SweeperConfig,
 };
 pub use middleware::{DriverMiddleware, LatencyReporter, latency_middleware, wrap_driver};
 pub use mime::{SNIFF_SIZE, detect_mime, sniff_body};
@@ -58,9 +70,11 @@ pub use policy::{
 pub use registry::{
     Filter, MemoryRegistry, MetadataStore, Record, SessionState, UploadSession,
 };
+pub use router::{FixedRouter, RouteContext, Router};
 pub use secret::SecretString;
 pub use seeker::RangeSeeker;
 pub use singleflight::Singleflight;
+pub use tokio_util::sync::CancellationToken;
 pub use types::{ByteRange, ExpectedSize, PartNumber};
 pub use url::{
     CdnResolver, CustomUrlResolver, DEFAULT_PRESIGN_EXPIRY, S3PathResolver, UrlResolver,

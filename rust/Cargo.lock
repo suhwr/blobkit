@@ -80,6 +80,7 @@ dependencies = [
 name = "blobkit"
 version = "0.1.0"
 dependencies = [
+ "async-trait",
  "blobkit-core",
  "blobkit-fs",
  "blobkit-sql",
