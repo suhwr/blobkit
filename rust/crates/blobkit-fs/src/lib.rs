@@ -1,9 +1,12 @@
 //! Hardened local filesystem driver (`provider/fs` at Go `c54381c`).
 //!
 //! Upgrades over Go:
-//! - Kernel-enforced TOCTOU-resistant symlink confinement via [`confinement::ConfinedRoot`]
-//!   (`openat` + `O_NOFOLLOW | O_DIRECTORY` on Unix).
-//! - RAII [`TempGuard`] guarantees cancelled/dropped futures leave zero `.tmp_*` leftovers.
+//! - Kernel-enforced TOCTOU-resistant symlink confinement via [`confinement::ConfinedRoot`]:
+//!   every `put`, `get`, `head`, `delete`, `copy`, and `complete_multipart` runs anchored to
+//!   directory descriptors (`openat(O_NOFOLLOW | O_DIRECTORY)`, `renameat`, `unlinkat`,
+//!   `f.sync_all()`, and parent-directory `fsync`).
+//! - RAII [`confinement::ConfinedTempGuard`] guarantees cancelled/dropped futures leave zero
+//!   `.tmp_*` leftovers.
 //! - Uses [`ValidatedKey`] and [`PartNumber`] at every boundary; zero panics or direct indexing.
 //! - Maintains 100% Go-compatible on-disk layout and `.meta.json` sidecars.
 
@@ -14,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use blobkit_core::driver::Driver;
+use blobkit_core::driver::{BatchDeleteOutcome, Driver};
 use blobkit_core::error::{Error, Kind, Result};
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
@@ -31,7 +34,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::confinement::{ConfinedRoot, clean_lexical};
+use crate::confinement::{ConfinedParent, ConfinedRoot, clean_lexical};
 
 /// Go `fs.Config`.
 #[derive(Debug, Clone, Default)]
@@ -104,12 +107,6 @@ struct FsMeta {
     updated_at: DateTime<Utc>,
 }
 
-fn meta_path(p: &Path) -> PathBuf {
-    let mut s = p.as_os_str().to_owned();
-    s.push(".meta.json");
-    PathBuf::from(s)
-}
-
 /// Go's built-in `mime` table (with its charsets), then `mime_guess`, then `application/octet-stream`.
 #[must_use]
 pub fn content_type_for(key: &str) -> String {
@@ -145,36 +142,21 @@ pub fn content_type_for(key: &str) -> String {
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-/// RAII drop guard that removes a staged temp file unless explicitly disarmed.
-struct TempGuard(Option<PathBuf>);
+/// RAII drop guard for staging part temp files.
+struct StagingGuard(Option<PathBuf>);
 
-impl TempGuard {
+impl StagingGuard {
     fn disarm(&mut self) {
         self.0 = None;
     }
 }
 
-impl Drop for TempGuard {
+impl Drop for StagingGuard {
     fn drop(&mut self) {
         if let Some(p) = self.0.take() {
             let _ = std::fs::remove_file(p);
         }
     }
-}
-
-fn temp_name(dir: &Path, prefix: &str) -> PathBuf {
-    dir.join(format!("{prefix}{}", uuid::Uuid::new_v4().simple()))
-}
-
-#[cfg(unix)]
-async fn chmod(p: &Path, mode: u32) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(p, std::fs::Permissions::from_mode(mode)).await
-}
-
-#[cfg(not(unix))]
-async fn chmod(_p: &Path, _mode: u32) -> std::io::Result<()> {
-    Ok(())
 }
 
 async fn mkdir_all(dir: &Path, mode: u32) -> std::io::Result<()> {
@@ -235,35 +217,39 @@ impl FsDriver {
         self.confined.resolve_path(&vkey)
     }
 
-    async fn write_meta(&self, target: &Path, meta: &FsMeta) -> std::io::Result<()> {
-        let data = serde_json::to_vec_pretty(meta).map_err(std::io::Error::other)?;
-        let dir = target.parent().unwrap_or(Path::new("."));
-        let tmp = temp_name(dir, ".tmp_meta_");
-        let mut guard = TempGuard(Some(tmp.clone()));
-        tokio::fs::write(&tmp, &data).await?;
-        chmod(&tmp, self.cfg.file_mode).await?;
-        tokio::fs::rename(&tmp, meta_path(target)).await?;
+    /// Atomically writes the `.meta.json` sidecar inside `parent` using `openat(O_NOFOLLOW)` +
+    /// `sync_all()` + `renameat` + parent dir `fsync`.
+    async fn write_meta_confined(&self, parent: &ConfinedParent, meta: &FsMeta) -> Result<()> {
+        let data = serde_json::to_vec_pretty(meta)
+            .map_err(|e| Error::new(Kind::Other, format!("serialize sidecar: {e}")))?;
+        let (tmp_name, std_file, mut guard) =
+            parent.create_temp_file(".tmp_meta_", self.cfg.file_mode)?;
+        let mut f = tokio::fs::File::from_std(std_file);
+        f.write_all(&data).await?;
+        f.sync_all().await?;
+        drop(f);
+        parent.atomic_rename_and_sync(&tmp_name, &parent.sidecar_name())?;
         guard.disarm();
         Ok(())
     }
 
-    async fn read_meta(target: &Path) -> Option<FsMeta> {
-        let data = tokio::fs::read(meta_path(target)).await.ok()?;
-        serde_json::from_slice(&data).ok()
+    fn read_meta_confined(parent: &ConfinedParent) -> Option<FsMeta> {
+        let bytes = parent.read_sidecar_bytes()?;
+        serde_json::from_slice(&bytes).ok()
     }
 
-    /// Streams `body` into a temp file next to `target`, then atomically renames it into place.
+    /// Streams `body` into a temp file inside `parent`, syncs it to disk (`sync_all`), and
+    /// atomically swaps it into place via `renameat` + parent dir `fsync`.
     /// Returns `(size, md5_hex, sha256_hex)`.
-    async fn atomic_write(
+    async fn atomic_write_confined(
         &self,
-        target: &Path,
+        parent: &ConfinedParent,
         prefix: &str,
         body: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     ) -> Result<(u64, String, String)> {
-        let dir = target.parent().unwrap_or(Path::new("."));
-        let tmp = temp_name(dir, prefix);
-        let mut guard = TempGuard(Some(tmp.clone()));
-        let mut f = tokio::fs::File::create(&tmp).await?;
+        let (tmp_name, std_file, mut guard) =
+            parent.create_temp_file(prefix, self.cfg.file_mode)?;
+        let mut f = tokio::fs::File::from_std(std_file);
         let (mut md5, mut sha) = (Md5::new(), Sha256::new());
         let mut buf = vec![0u8; 64 * 1024];
         let mut n_total = 0u64;
@@ -280,9 +266,9 @@ impl FsDriver {
             n_total = n_total.saturating_add(n as u64);
         }
         f.flush().await?;
+        f.sync_all().await?;
         drop(f);
-        chmod(&tmp, self.cfg.file_mode).await?;
-        tokio::fs::rename(&tmp, target).await?;
+        parent.atomic_rename_and_sync(&tmp_name, parent.file_name())?;
         guard.disarm();
         Ok((
             n_total,
@@ -338,24 +324,37 @@ impl FsDriver {
         })
     }
 
-    async fn head_path(&self, key: &str, target: &Path) -> Result<Object> {
-        let fi = match tokio::fs::symlink_metadata(target).await {
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(self.err("head", key, Kind::SecurityViolation));
-            }
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.err("head", key, Kind::ObjectNotFound));
-            }
-            Err(e) => return Err(self.err("head", key, e)),
-        };
+    fn head_confined(&self, vkey: &ValidatedKey) -> Result<Object> {
+        let (std_file, parent) = self
+            .confined
+            .open_file_read(vkey)
+            .map_err(|e| self.err("head", vkey.as_str(), e))?;
+        let fi = std_file
+            .metadata()
+            .map_err(|e| self.err("head", vkey.as_str(), e))?;
         let meta = if self.cfg.enable_sidecar_meta {
-            Self::read_meta(target).await
+            Self::read_meta_confined(&parent)
         } else {
             None
         };
-        self.head_from_metadata(key, &fi, meta)
+        self.head_from_metadata(vkey.as_str(), &fi, meta)
     }
+}
+
+fn validate_upload_id(upload_id: &str) -> Result<()> {
+    if upload_id.is_empty() {
+        return Err(Kind::SessionNotFound.into());
+    }
+    if upload_id == "."
+        || upload_id == ".."
+        || upload_id.contains('/')
+        || upload_id.contains('\\')
+        || upload_id.contains('\0')
+        || upload_id.bytes().any(|b| b < 0x20 || b == 0x7F)
+    {
+        return Err(Kind::SecurityViolation.into());
+    }
+    Ok(())
 }
 
 /// Go fs range handling (including Go quirk: `bytes=<size>-<n>` returns empty body).
@@ -413,11 +412,11 @@ impl Driver for FsDriver {
 
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
-        let target = self.confined.ensure_parent_dirs(&vkey, self.cfg.dir_mode)?;
+        let parent = self.confined.ensure_parent_dir(&vkey, self.cfg.dir_mode)?;
         let expected = ExpectedSize::from_put_options(opts)?;
         let mut sr = SizeReader::with_expected(body, expected);
         let (size, md5, sha) = self
-            .atomic_write(&target, ".tmp_put_", &mut sr)
+            .atomic_write_confined(&parent, ".tmp_put_", &mut sr)
             .await
             .map_err(|e| self.err("put", vkey.as_str(), e))?;
         let now = Utc::now();
@@ -449,8 +448,8 @@ impl Driver for FsDriver {
                 created_at: stored.created_at.unwrap_or(now),
                 updated_at: now,
             };
-            if let Err(e) = self.write_meta(&target, &meta).await {
-                let _ = tokio::fs::remove_file(&target).await;
+            if let Err(e) = self.write_meta_confined(&parent, &meta).await {
+                let _ = parent.unlink_ignore_missing(parent.file_name());
                 return Err(self.err("put", &stored.key, e));
             }
         }
@@ -460,7 +459,7 @@ impl Driver for FsDriver {
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
         let vkey = ValidatedKey::parse(key)?;
         // TOCTOU-resistant open via confined root descriptor (O_NOFOLLOW on Unix).
-        let std_file = self.confined.open_file_read(&vkey)?;
+        let (std_file, parent) = self.confined.open_file_read(&vkey)?;
         let mut f = tokio::fs::File::from_std(std_file);
         let fi = f
             .metadata()
@@ -469,9 +468,8 @@ impl Driver for FsDriver {
         if fi.is_dir() {
             return Err(self.err("get", vkey.as_str(), Kind::ObjectNotFound));
         }
-        let target = self.confined.resolve_path(&vkey)?;
         let meta = if self.cfg.enable_sidecar_meta {
-            Self::read_meta(&target).await
+            Self::read_meta_confined(&parent)
         } else {
             None
         };
@@ -500,39 +498,32 @@ impl Driver for FsDriver {
 
     async fn head(&self, key: &str) -> Result<Object> {
         let vkey = ValidatedKey::parse(key)?;
-        let target = self.confined.resolve_path(&vkey)?;
-        self.head_path(vkey.as_str(), &target).await
+        self.head_confined(&vkey)
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
         let vkey = ValidatedKey::parse(key)?;
-        let target = self.confined.resolve_path(&vkey)?;
-        match tokio::fs::remove_file(&target).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(self.err("delete", vkey.as_str(), e)),
-        }
-        let _ = tokio::fs::remove_file(meta_path(&target)).await;
-        Ok(())
+        self.confined
+            .unlink_key_and_sidecar(&vkey)
+            .map_err(|e| self.err("delete", vkey.as_str(), e))
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
-        let mut validated = Vec::with_capacity(keys.len());
-        for k in keys {
-            validated.push(ValidatedKey::parse(k)?);
-        }
-        let mut deleted = Vec::new();
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        let mut deleted = Vec::with_capacity(keys.len());
         let mut errs = Vec::new();
-        for k in &validated {
-            match self.delete(k.as_str()).await {
-                Ok(()) => deleted.push(k.as_str().to_owned()),
+        for k in keys {
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
                 Err(e) => errs.push(format!("{k}: {e}")),
             }
         }
-        if errs.is_empty() {
-            Ok(deleted)
+        let error = if errs.is_empty() {
+            None
         } else {
-            Err(self.err(
+            Some(self.err(
                 "delete_batch",
                 "",
                 Error::new(
@@ -540,7 +531,8 @@ impl Driver for FsDriver {
                     format!("batch delete errors: {}", errs.join("; ")),
                 ),
             ))
-        }
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -549,20 +541,19 @@ impl Driver for FsDriver {
         if vsrc == vdst {
             return self.head(vsrc.as_str()).await.map(|_| ());
         }
-        let sp = self.confined.resolve_path(&vsrc)?;
-        let dp = self.confined.ensure_parent_dirs(&vdst, self.cfg.dir_mode)?;
-        let std_sf = self.confined.open_file_read(&vsrc)?;
+        let (std_sf, src_parent) = self.confined.open_file_read(&vsrc)?;
+        let dst_parent = self.confined.ensure_parent_dir(&vdst, self.cfg.dir_mode)?;
         let mut sf = tokio::fs::File::from_std(std_sf);
-        self.atomic_write(&dp, ".tmp_copy_", &mut sf)
+        self.atomic_write_confined(&dst_parent, ".tmp_copy_", &mut sf)
             .await
             .map_err(|e| self.err("copy", vdst.as_str(), e))?;
         if self.cfg.enable_sidecar_meta
-            && let Some(mut meta) = Self::read_meta(&sp).await
+            && let Some(mut meta) = Self::read_meta_confined(&src_parent)
         {
             meta.key = vdst.as_str().to_owned();
             meta.updated_at = Utc::now();
-            if let Err(e) = self.write_meta(&dp, &meta).await {
-                let _ = tokio::fs::remove_file(&dp).await;
+            if let Err(e) = self.write_meta_confined(&dst_parent, &meta).await {
+                let _ = dst_parent.unlink_ignore_missing(dst_parent.file_name());
                 return Err(self.err("copy", vdst.as_str(), e));
             }
         }
@@ -572,7 +563,7 @@ impl Driver for FsDriver {
     async fn list(&self, opts: &ListOptions) -> Result<ListResult> {
         let root = self.cfg.root_dir.clone();
         let staging = self.cfg.staging_dir.clone();
-        let mut files = Vec::new();
+        let mut keys = Vec::new();
         let mut prefixes = BTreeSet::new();
         let mut stack = vec![root.clone()];
         while let Some(dir) = stack.pop() {
@@ -614,13 +605,15 @@ impl Driver for FsDriver {
                     prefixes.insert(format!("{}{part}", opts.prefix));
                     continue;
                 }
-                files.push((rel_slash, path));
+                keys.push(rel_slash);
             }
         }
-        files.sort();
-        let mut objects = Vec::with_capacity(files.len());
-        for (key, path) in &files {
-            if let Ok(o) = self.head_path(key, path).await {
+        keys.sort();
+        let mut objects = Vec::with_capacity(keys.len());
+        for key in &keys {
+            if let Ok(vk) = ValidatedKey::parse(key)
+                && let Ok(o) = self.head_confined(&vk)
+            {
                 objects.push(o);
             }
         }
@@ -717,7 +710,7 @@ impl Driver for FsDriver {
         };
         let _g = lock.lock().await;
         let part = staging.join(format!("part_{:05}", pnum.get()));
-        let mut guard = TempGuard(Some(part.clone()));
+        let mut guard = StagingGuard(Some(part.clone()));
         let mut f = tokio::fs::File::create(&part)
             .await
             .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
@@ -740,6 +733,9 @@ impl Driver for FsDriver {
             }
         }
         f.flush()
+            .await
+            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+        f.sync_all()
             .await
             .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
         guard.disarm();
@@ -776,7 +772,7 @@ impl Driver for FsDriver {
             _ => return Err(self.err(op, vkey.as_str(), Kind::SessionNotFound)),
         };
         let _g = lock.lock().await;
-        let target = self.confined.ensure_parent_dirs(&vkey, self.cfg.dir_mode)?;
+        let parent = self.confined.ensure_parent_dir(&vkey, self.cfg.dir_mode)?;
         let mut chain: Box<dyn tokio::io::AsyncRead + Send + Unpin> = Box::new(tokio::io::empty());
         for n in &nums {
             let p = staging.join(format!("part_{:05}", n.get()));
@@ -790,7 +786,7 @@ impl Driver for FsDriver {
             chain = Box::new(chain.chain(f));
         }
         let (size, md5, sha) = self
-            .atomic_write(&target, ".tmp_complete_", &mut chain)
+            .atomic_write_confined(&parent, ".tmp_complete_", &mut chain)
             .await
             .map_err(|e| self.err(op, vkey.as_str(), e))?;
         let now = Utc::now();
@@ -814,8 +810,8 @@ impl Driver for FsDriver {
                 created_at: res.created_at.unwrap_or(now),
                 updated_at: now,
             };
-            if let Err(e) = self.write_meta(&target, &meta).await {
-                let _ = tokio::fs::remove_file(&target).await;
+            if let Err(e) = self.write_meta_confined(&parent, &meta).await {
+                let _ = parent.unlink_ignore_missing(parent.file_name());
                 return Err(self.err(op, &res.key, e));
             }
         }
@@ -825,21 +821,30 @@ impl Driver for FsDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        let _vkey = ValidatedKey::parse(key)?;
-        if upload_id.is_empty() {
-            return Ok(());
-        }
+        let vkey = ValidatedKey::parse(key)?;
+        validate_upload_id(upload_id).map_err(|e| self.err("abort_multipart", vkey.as_str(), e))?;
         let s = self.sessions.write().await.remove(upload_id);
         let staging = match s {
-            Some(s) => {
+            Some(s) if s.key == vkey => {
                 let _g = s.lock.lock().await;
                 s.staging
             }
-            None => self
-                .cfg
-                .root_dir
-                .join(&self.cfg.staging_dir)
-                .join(upload_id),
+            Some(other) => {
+                // Restore mismatched session and report SessionNotFound for this key.
+                self.sessions.write().await.insert(upload_id.to_owned(), other);
+                return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
+            }
+            None => {
+                let candidate = self
+                    .cfg
+                    .root_dir
+                    .join(&self.cfg.staging_dir)
+                    .join(upload_id);
+                if tokio::fs::metadata(&candidate).await.is_err() {
+                    return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
+                }
+                candidate
+            }
         };
         let _ = tokio::fs::remove_dir_all(staging).await;
         Ok(())
@@ -850,6 +855,7 @@ impl Driver for FsDriver {
         if upload_id.is_empty() {
             return Err(self.err("list_parts", vkey.as_str(), Kind::InvalidId));
         }
+        validate_upload_id(upload_id).map_err(|e| self.err("list_parts", vkey.as_str(), e))?;
         let staging = match self.sessions.read().await.get(upload_id) {
             Some(s) if s.key != vkey => {
                 return Err(self.err("list_parts", vkey.as_str(), Kind::SessionNotFound));
@@ -918,7 +924,6 @@ const FILE_PATH: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMER
     .remove(b'=')
     .remove(b'@');
 
-// Keep `expected_size` imported cleanly if used externally.
 #[doc(hidden)]
 pub fn _fs_expected_size(o: &PutOptions) -> Option<u64> {
     expected_size(o)
@@ -943,5 +948,9 @@ mod tests {
         assert_eq!(content_type_for("a/b.WEBP"), "image/webp");
         assert_eq!(content_type_for("a/b"), "application/octet-stream");
         assert_eq!(content_type_for("x.mp4"), "video/mp4");
+        assert_eq!(validate_upload_id("../escape").unwrap_err().kind, Kind::SecurityViolation);
+        assert_eq!(validate_upload_id("a/b").unwrap_err().kind, Kind::SecurityViolation);
+        assert_eq!(validate_upload_id("").unwrap_err().kind, Kind::SessionNotFound);
+        assert!(validate_upload_id("01934b6e-valid-id").is_ok());
     }
 }

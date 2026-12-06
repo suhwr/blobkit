@@ -9,10 +9,11 @@ use std::time::Duration;
 use blobkit::provider::memory::{Config as MemConfig, MemoryDriver};
 use blobkit::testutil::{FaultConfig, FaultDriver};
 use blobkit::{
-    CapabilityRouter, CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, Client, Driver,
-    Error, FailoverConfig, FailoverRouter, FleetCircuitSpec, FleetRoutingConfig, Kind,
-    NamespaceRouter, Operation, PutOptions, RouteContext, Router, RoutingStrategy, Tier,
-    TierTarget, TieredRouter, WeightedRouter, WeightedTarget, build_fleet_router,
+    CapabilityRouter, CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, Client, Clock,
+    Driver, Error, FailoverConfig, FailoverRouter, FleetCircuitSpec, FleetConfig,
+    FleetProviderSpec, FleetRoutingConfig, Kind, ManualClock, NamespaceRouter, Operation,
+    PutOptions, RouteContext, Router, RoutingStrategy, SecretString, Tier, TierTarget,
+    TieredRouter, WeightedRouter, WeightedTarget, build_fleet_router,
 };
 
 fn mem(name: &str) -> Arc<dyn Driver> {
@@ -133,28 +134,32 @@ async fn failover_and_circuit_breaker_respect_permanent_vs_transient_clm010() {
         "primary"
     );
 
-    // CircuitBreakerRouter 3-state transitions
+    // CircuitBreakerRouter 3-state transitions with deterministic injectable ManualClock
+    let clock = Arc::new(ManualClock::new());
     let cb = CircuitBreakerRouter::new(CircuitBreakerConfig {
         primary: Arc::clone(&p),
         fallback: Some(Arc::clone(&s)),
         failure_threshold: 2,
         success_threshold: 2,
-        cooldown: Duration::from_millis(30),
+        cooldown: Duration::from_secs(30),
+        clock: Some(Arc::clone(&clock) as Arc<dyn Clock>),
     });
     assert_eq!(cb.state(), CircuitState::Closed);
     cb.report_failure("primary", &Error::from(Kind::ObjectNotFound));
     cb.report_failure("primary", &Error::from(Kind::SecurityViolation));
     assert_eq!(cb.state(), CircuitState::Closed);
 
+    // CLM-010 + QuotaExceeded transient classification: QuotaExceeded DOES trip breaker
     cb.report_failure("primary", &Error::from(Kind::ProviderUnavailable));
-    cb.report_failure("primary", &Error::from(Kind::ProviderUnavailable));
+    cb.report_failure("primary", &Error::from(Kind::QuotaExceeded));
     assert_eq!(cb.state(), CircuitState::Open);
     assert_eq!(
         cb.select(&RouteContext::new(Operation::Put)).unwrap().name(),
         "secondary"
     );
 
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Advance ManualClock past cooldown deterministically (no sleep!)
+    clock.advance(Duration::from_secs(31));
     assert_eq!(
         cb.select(&RouteContext::new(Operation::Put)).unwrap().name(),
         "primary"
@@ -169,6 +174,29 @@ async fn failover_and_circuit_breaker_respect_permanent_vs_transient_clm010() {
     assert_eq!(cb.state(), CircuitState::HalfOpen);
     cb.report_success("primary");
     assert_eq!(cb.state(), CircuitState::Closed);
+
+    // Declarative FleetConfig validation with SecretString credentials
+    let fcfg = FleetConfig {
+        providers: vec![FleetProviderSpec {
+            name: "primary".into(),
+            kind: "s3".into(),
+            endpoint: "https://s3.example.com".into(),
+            bucket: "b".into(),
+            region: "us-east-1".into(),
+            root_dir: String::new(),
+            access_key: Some("AKIAEXAMPLE".into()),
+            secret_key: Some(SecretString::new("super-secret-fleet")),
+            bearer_token: None,
+            options: BTreeMap::new(),
+        }],
+        routing: FleetRoutingConfig {
+            strategy: RoutingStrategy::Fixed,
+            default_provider: "primary".into(),
+            ..FleetRoutingConfig::default()
+        },
+    };
+    fcfg.validate().unwrap();
+    assert!(!format!("{fcfg:?}").contains("super-secret-fleet"));
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use blobkit_core::driver::{Driver, PermanentDeleter};
+use blobkit_core::driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 use blobkit_core::error::{Error, Kind, Result};
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
@@ -20,7 +20,7 @@ use blobkit_core::object::{
 };
 use blobkit_core::preconditions::check_preconditions;
 use blobkit_core::secret::SecretString;
-use blobkit_core::size_reader::{SizeReader, read_payload};
+use blobkit_core::size_reader::{SizeReader, read_next_chunk, read_payload_bounded};
 use blobkit_core::types::{ExpectedSize, PartNumber};
 use blobkit_core::url::DEFAULT_PRESIGN_EXPIRY;
 use blobkit_gdrive::auth::{
@@ -34,12 +34,13 @@ use ring::rand::SystemRandom;
 use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
 pub const DEFAULT_STORAGE_API_BASE_URL: &str = "https://storage.googleapis.com/storage/v1";
 pub const DEFAULT_UPLOAD_API_BASE_URL: &str = "https://storage.googleapis.com/upload/storage/v1";
 pub const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.full_control";
+pub const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
+pub const MAX_PART_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 
 const GCS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -60,6 +61,8 @@ pub struct Config {
     pub public_base_url: String,
     pub storage_api_base_url: String,
     pub upload_api_base_url: String,
+    /// Chunk size for GCS resumable streaming uploads (default 8 MiB).
+    pub chunk_size: usize,
     pub request_timeout: Duration,
 }
 
@@ -76,6 +79,7 @@ impl Default for Config {
             public_base_url: String::new(),
             storage_api_base_url: DEFAULT_STORAGE_API_BASE_URL.into(),
             upload_api_base_url: DEFAULT_UPLOAD_API_BASE_URL.into(),
+            chunk_size: DEFAULT_CHUNK_SIZE,
             request_timeout: Duration::from_secs(60),
         }
     }
@@ -175,10 +179,24 @@ impl GcsDriver {
             )?)
         } else if let Some(tok) = cfg.bearer_token.clone() {
             Arc::new(StaticTokenProvider(tok))
+        } else if let Ok(adc_path) = std::env::var("GOOGLE_APPLICATION_CREDENTIALS")
+            && !adc_path.trim().is_empty()
+        {
+            let json_bytes = std::fs::read(adc_path.trim()).map_err(|e| {
+                Error::new(
+                    Kind::InvalidCredentials,
+                    format!("blobkit/gcs: failed to read GOOGLE_APPLICATION_CREDENTIALS: {e}"),
+                )
+            })?;
+            Arc::new(ServiceAccountTokenProvider::from_json(
+                &json_bytes,
+                GCS_SCOPE,
+                http.clone(),
+            )?)
         } else {
             return Err(Error::new(
                 Kind::InvalidCredentials,
-                "blobkit/gcs: bearer_token, service_account_json, or token_provider required",
+                "blobkit/gcs: bearer_token, service_account_json, GOOGLE_APPLICATION_CREDENTIALS, or token_provider required",
             ));
         };
 
@@ -422,11 +440,26 @@ impl Driver for GcsDriver {
 
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
-        let _expected = ExpectedSize::from_put_options(opts)?;
-        let data = read_payload(body, opts)
+        let expected = ExpectedSize::from_put_options(opts)?;
+        let mut sr = SizeReader::with_expected(body, expected);
+        let chunk_size = self.cfg.chunk_size.max(256 * 1024);
+
+        let chunk1 = read_next_chunk(&mut sr, chunk_size)
             .await
             .map_err(|e| self.err("put", vkey.as_str(), e))?;
-        self.upload_bytes(&vkey, obj, data, opts).await
+        let chunk2 = if chunk1.len() >= chunk_size {
+            read_next_chunk(&mut sr, chunk_size)
+                .await
+                .map_err(|e| self.err("put", vkey.as_str(), e))?
+        } else {
+            Vec::new()
+        };
+        if chunk2.is_empty() {
+            return self.upload_bytes(&vkey, obj, chunk1, opts).await;
+        }
+        // Stream via GCS Resumable Upload protocol (O(chunk_size) peak RAM).
+        self.upload_resumable(&vkey, obj, opts, chunk1, chunk2, &mut sr)
+            .await
     }
 
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
@@ -524,14 +557,24 @@ impl Driver for GcsDriver {
         }
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err("delete_batch", "", Error::new(Kind::Other, errs.join("; "))))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -656,11 +699,17 @@ impl Driver for GcsDriver {
         let pnum = PartNumber::from_i32(part_number)?;
         let exact = u64::try_from(size)
             .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SizeMismatch))?;
-        let mut sr = SizeReader::new(body, Some(exact));
-        let mut data = Vec::new();
-        sr.read_to_end(&mut data)
-            .await
-            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+        let data = read_payload_bounded(
+            body,
+            &PutOptions {
+                size: i64::try_from(exact).unwrap_or(i64::MAX),
+                explicit_size: true,
+                ..PutOptions::default()
+            },
+            MAX_PART_MEMORY_BYTES,
+        )
+        .await
+        .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
         let etag = format!("\"{}\"", hex::encode(Md5::digest(&data)));
         let mut map = self.sessions.write();
         match map.get_mut(upload_id) {
@@ -733,9 +782,17 @@ impl Driver for GcsDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        let _ = ValidatedKey::parse(key)?;
-        self.sessions.write().remove(upload_id);
-        Ok(())
+        let vkey = ValidatedKey::parse(key)?;
+        if upload_id.is_empty() {
+            return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
+        }
+        let mut map = self.sessions.write();
+        if map.get(upload_id).is_some_and(|s| s.key == vkey) {
+            map.remove(upload_id);
+            Ok(())
+        } else {
+            Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound))
+        }
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
@@ -823,13 +880,150 @@ impl PermanentDeleter for GcsDriver {
         self.delete(vkey.as_str()).await
     }
 
-    async fn permanent_delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.permanent_delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.permanent_delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err(
+                "permanent_delete_batch",
+                "",
+                Error::new(Kind::Other, errs.join("; ")),
+            ))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
+    }
+}
+
+impl GcsDriver {
+    async fn upload_resumable(
+        &self,
+        vkey: &ValidatedKey,
+        obj: &Object,
+        opts: &PutOptions,
+        chunk1: Vec<u8>,
+        chunk2: Vec<u8>,
+        sr: &mut SizeReader<Body>,
+    ) -> Result<Object> {
+        let chunk_size = self.cfg.chunk_size.max(256 * 1024);
+        let ct = if !opts.content_type.is_empty() {
+            opts.content_type.clone()
+        } else if !obj.content_type.is_empty() {
+            obj.content_type.clone()
+        } else {
+            "application/octet-stream".into()
+        };
+        let mut meta = obj.metadata.clone();
+        meta.extend(opts.metadata.clone());
+        if !obj.id.is_empty() {
+            meta.insert("blobkit_id".into(), obj.id.clone());
+        }
+        let init_url = format!(
+            "{}/b/{}/o?uploadType=resumable&name={}",
+            self.cfg.upload_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vkey.as_str())
+        );
+        let init_body = serde_json::json!({
+            "name": vkey.as_str(),
+            "contentType": ct,
+            "metadata": meta,
+        });
+        let auth = self.bearer_header().await?;
+        let init_resp = self
+            .http
+            .post(&init_url)
+            .header("authorization", auth.clone())
+            .header("x-upload-content-type", ct.as_str())
+            .json(&init_body)
+            .send()
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !init_resp.status().is_success() {
+            let st = init_resp.status();
+            let text = init_resp.text().await.unwrap_or_default();
+            return Err(self.err("put", vkey.as_str(), Self::map_status(st, &text)));
+        }
+        let session_uri = init_resp
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+            .ok_or_else(|| self.err("put", vkey.as_str(), Error::new(Kind::Other, "gcs resumable missing Location header")))?;
+
+        let mut sha = Sha256::new();
+        let mut offset = 0u64;
+        let mut current = chunk1;
+        let mut next = chunk2;
+        let mut final_gobj: Option<GcsObject> = None;
+
+        loop {
+            let is_last = next.is_empty();
+            sha.update(&current);
+            let clen = current.len() as u64;
+            let end = offset.saturating_add(clen).saturating_sub(1);
+            let total_part = if is_last {
+                offset.saturating_add(clen).to_string()
+            } else {
+                "*".into()
+            };
+            let range_hdr = format!("bytes {offset}-{end}/{total_part}");
+            let resp = self
+                .http
+                .put(&session_uri)
+                .header("authorization", auth.clone())
+                .header("content-range", range_hdr)
+                .body(current)
+                .send()
+                .await
+                .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+            let status = resp.status();
+            offset = offset.saturating_add(clen);
+            if status.as_u16() == 308 && !is_last {
+                current = next;
+                next = read_next_chunk(sr, chunk_size)
+                    .await
+                    .map_err(|e| self.err("put", vkey.as_str(), e))?;
+                continue;
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(self.err("put", vkey.as_str(), Self::map_status(status, &text)));
+            }
+            if let Ok(gobj) = resp.json::<GcsObject>().await {
+                final_gobj = Some(gobj);
+            }
+            if is_last {
+                break;
+            }
+            current = next;
+            next = read_next_chunk(sr, chunk_size)
+                .await
+                .map_err(|e| self.err("put", vkey.as_str(), e))?;
+        }
+
+        let mut stored = match final_gobj {
+            Some(g) => self.to_object(g),
+            None => {
+                let mut o = obj.clone();
+                o.bucket.clone_from(&self.cfg.bucket);
+                o.provider.clone_from(&self.cfg.name);
+                o
+            }
+        };
+        stored.size = i64::try_from(offset).unwrap_or(i64::MAX);
+        stored.checksum_sha256 = hex::encode(sha.finalize());
+        stored.status = LifecycleState::Committed;
+        Ok(stored)
     }
 }

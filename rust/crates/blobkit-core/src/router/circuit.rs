@@ -1,4 +1,4 @@
-//! 3-state circuit breaker router (`router/circuit.go`).
+//! 3-state circuit breaker router (`router/circuit.go`) with injectable monotonic [`Clock`].
 //!
 //! Honors CLM-010: permanent client errors (`is_permanent(err)`) never trip the breaker.
 
@@ -10,6 +10,55 @@ use parking_lot::Mutex;
 use crate::driver::Driver;
 use crate::error::{Error, Kind, Result, is_permanent};
 use crate::router::{RouteContext, Router};
+
+/// Injectable monotonic clock for deterministic circuit-breaker cooldown testing.
+pub trait Clock: Send + Sync {
+    fn now(&self) -> Instant;
+}
+
+/// Default production clock backed by [`Instant::now`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> Instant {
+        Instant::now()
+    }
+}
+
+/// Deterministic test clock that only advances when [`ManualClock::advance`] is called.
+#[derive(Debug)]
+pub struct ManualClock {
+    current: Mutex<Instant>,
+}
+
+impl Default for ManualClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ManualClock {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            current: Mutex::new(Instant::now()),
+        }
+    }
+
+    pub fn advance(&self, delta: Duration) {
+        let mut guard = self.current.lock();
+        if let Some(next) = guard.checked_add(delta) {
+            *guard = next;
+        }
+    }
+}
+
+impl Clock for ManualClock {
+    fn now(&self) -> Instant {
+        *self.current.lock()
+    }
+}
 
 /// Operational state of a [`CircuitBreakerRouter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +76,8 @@ pub struct CircuitBreakerConfig {
     pub failure_threshold: u32,
     pub success_threshold: u32,
     pub cooldown: Duration,
+    /// Optional injectable clock (defaults to [`SystemClock`]).
+    pub clock: Option<Arc<dyn Clock>>,
 }
 
 struct BreakerState {
@@ -45,6 +96,7 @@ pub struct CircuitBreakerRouter {
     failure_threshold: u32,
     success_threshold: u32,
     cooldown: Duration,
+    clock: Arc<dyn Clock>,
     state: Mutex<BreakerState>,
 }
 
@@ -78,6 +130,7 @@ impl CircuitBreakerRouter {
             } else {
                 cfg.cooldown
             },
+            clock: cfg.clock.unwrap_or_else(|| Arc::new(SystemClock)),
             state: Mutex::new(BreakerState {
                 state: CircuitState::Closed,
                 consecutive_fails: 0,
@@ -89,11 +142,17 @@ impl CircuitBreakerRouter {
         }
     }
 
+    fn elapsed_since(&self, since: Instant) -> Duration {
+        self.clock.now().saturating_duration_since(since)
+    }
+
     #[must_use]
     pub fn state(&self) -> CircuitState {
         let mut st = self.state.lock();
         if st.state == CircuitState::Open
-            && st.last_tripped.is_some_and(|t| t.elapsed() >= self.cooldown)
+            && st
+                .last_tripped
+                .is_some_and(|t| self.elapsed_since(t) >= self.cooldown)
         {
             st.state = CircuitState::HalfOpen;
             st.consecutive_wins = 0;
@@ -123,11 +182,14 @@ impl Router for CircuitBreakerRouter {
         match st.state {
             CircuitState::Closed => Ok(Arc::clone(&self.primary)),
             CircuitState::Open => {
-                if st.last_tripped.is_some_and(|t| t.elapsed() >= self.cooldown) {
+                if st
+                    .last_tripped
+                    .is_some_and(|t| self.elapsed_since(t) >= self.cooldown)
+                {
                     st.state = CircuitState::HalfOpen;
                     st.consecutive_wins = 0;
                     st.probe_in_flight = true;
-                    st.probe_started = Some(Instant::now());
+                    st.probe_started = Some(self.clock.now());
                     return Ok(Arc::clone(&self.primary));
                 }
                 if let Some(fb) = &self.fallback {
@@ -142,10 +204,10 @@ impl Router for CircuitBreakerRouter {
             CircuitState::HalfOpen => {
                 let lease_expired = st
                     .probe_started
-                    .is_some_and(|t| t.elapsed() >= self.cooldown);
+                    .is_some_and(|t| self.elapsed_since(t) >= self.cooldown);
                 if !st.probe_in_flight || lease_expired {
                     st.probe_in_flight = true;
-                    st.probe_started = Some(Instant::now());
+                    st.probe_started = Some(self.clock.now());
                     return Ok(Arc::clone(&self.primary));
                 }
                 if let Some(fb) = &self.fallback {
@@ -179,7 +241,7 @@ impl Router for CircuitBreakerRouter {
                 return;
             }
             st.state = CircuitState::Open;
-            st.last_tripped = Some(Instant::now());
+            st.last_tripped = Some(self.clock.now());
             st.consecutive_wins = 0;
             return;
         }
@@ -190,7 +252,7 @@ impl Router for CircuitBreakerRouter {
             st.consecutive_fails = st.consecutive_fails.saturating_add(1);
             if st.consecutive_fails >= self.failure_threshold {
                 st.state = CircuitState::Open;
-                st.last_tripped = Some(Instant::now());
+                st.last_tripped = Some(self.clock.now());
             }
         }
     }

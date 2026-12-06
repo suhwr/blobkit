@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
-use blobkit_core::driver::{Driver, PermanentDeleter};
+use blobkit_core::driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 use blobkit_core::error::{Error, Kind, Result};
 use blobkit_core::object::{
     Body, Capability, CompletedPart, GetOptions, ListOptions, ListResult, Object, ObjectReader,
@@ -225,9 +225,11 @@ impl<D: Driver> Driver for FaultDriver<D> {
         self.inner.delete(key).await
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let err = self.cfg.load().delete_batch_err.clone();
-        self.pre_flight(err).await?;
+        if let Err(e) = self.pre_flight(err).await {
+            return BatchDeleteOutcome::err(e);
+        }
         self.inner.delete_batch(keys).await
     }
 

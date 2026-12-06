@@ -12,6 +12,78 @@ use crate::router::{
     CircuitBreakerConfig, CircuitBreakerRouter, FailoverConfig, FailoverRouter, FixedRouter,
     NamespaceRouter, Router, WeightedRouter, WeightedTarget,
 };
+use crate::secret::SecretString;
+
+/// Declarative provider entry inside [`FleetConfig`] with secret-protected credentials.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FleetProviderSpec {
+    pub name: String,
+    pub kind: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub bucket: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub root_dir: String,
+    #[serde(default)]
+    pub access_key: Option<String>,
+    #[serde(default)]
+    pub secret_key: Option<SecretString>,
+    #[serde(default)]
+    pub bearer_token: Option<SecretString>,
+    #[serde(default)]
+    pub options: BTreeMap<String, String>,
+}
+
+/// Top-level declarative fleet configuration bundling providers and routing rules (`router/fleet`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct FleetConfig {
+    #[serde(default)]
+    pub providers: Vec<FleetProviderSpec>,
+    #[serde(default)]
+    pub routing: FleetRoutingConfig,
+}
+
+impl FleetConfig {
+    /// Validates provider uniqueness and cross-references with routing rules.
+    pub fn validate(&self) -> Result<()> {
+        if self.providers.is_empty() {
+            return Err(Error::new(
+                Kind::Other,
+                "fleet: at least one provider must be configured",
+            ));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for p in &self.providers {
+            if p.name.trim().is_empty() || p.kind.trim().is_empty() {
+                return Err(Error::new(
+                    Kind::Other,
+                    "fleet: provider name and kind are required",
+                ));
+            }
+            if !seen.insert(p.name.as_str()) {
+                return Err(Error::new(
+                    Kind::Other,
+                    format!("fleet: duplicate provider name {:?}", p.name),
+                ));
+            }
+        }
+        if !self.routing.default_provider.is_empty()
+            && !seen.contains(self.routing.default_provider.as_str())
+        {
+            return Err(Error::new(
+                Kind::Other,
+                format!(
+                    "fleet: default_provider {:?} not found in providers",
+                    self.routing.default_provider
+                ),
+            ));
+        }
+        Ok(())
+    }
+}
 
 /// Supported declarative fleet routing strategies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -159,6 +231,7 @@ pub fn build_fleet_router(
                 failure_threshold: spec.failure_threshold,
                 success_threshold: spec.success_threshold,
                 cooldown: Duration::from_secs(spec.cooldown_secs),
+                clock: None,
             })))
         }
         RoutingStrategy::Weighted => {

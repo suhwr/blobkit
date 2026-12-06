@@ -72,16 +72,99 @@ fn workspace_contains_zero_unsafe_code_and_forbids_unsafe_in_manifest() {
 }
 
 #[test]
-fn all_eight_providers_are_wired_in_facade() {
-    // Compile-time type checks proving 8/8 Go provider parity in `blobkit::provider::*`.
-    let _ = std::any::type_name::<blobkit::provider::memory::MemoryDriver>();
-    let _ = std::any::type_name::<blobkit::provider::fs::FsDriver>();
-    let _ = std::any::type_name::<blobkit::provider::s3::S3Driver>();
-    let _ = std::any::type_name::<blobkit::provider::gdrive::GDriveDriver>();
-    let _ = std::any::type_name::<blobkit::provider::gcs::GcsDriver>();
-    let _ = std::any::type_name::<blobkit::provider::azure::AzureDriver>();
-    let _ = std::any::type_name::<blobkit::provider::sftp::SftpDriver>();
-    let _ = std::any::type_name::<blobkit::provider::webdav::WebDavDriver>();
+fn all_eight_providers_instantiate_and_report_valid_capabilities() {
+    use blobkit::Driver;
+    use blobkit::SecretString;
+    use blobkit::object::Capability;
+
+    let tmp = tempfile::tempdir().unwrap();
+
+    let mem = blobkit::provider::memory::MemoryDriver::new(blobkit::provider::memory::Config {
+        name: "p-mem".into(),
+        bucket: "b".into(),
+        ..blobkit::provider::memory::Config::default()
+    });
+    assert_eq!(mem.name(), "p-mem");
+    assert!(mem.capabilities().has(Capability::DIRECT_PUT | Capability::MULTIPART_SESSION));
+
+    let fs = blobkit::provider::fs::FsDriver::new(blobkit::provider::fs::Config {
+        name: "p-fs".into(),
+        root_dir: tmp.path().join("fs"),
+        ..blobkit::provider::fs::Config::default()
+    })
+    .unwrap();
+    assert_eq!(fs.name(), "p-fs");
+    assert!(fs.capabilities().has(Capability::DIRECT_PUT | Capability::MULTIPART_SESSION));
+
+    let s3 = blobkit::provider::s3::S3Driver::new(blobkit::provider::s3::Config {
+        name: "p-s3".into(),
+        endpoint: "http://127.0.0.1:9000".into(),
+        bucket: "b".into(),
+        region: "us-east-1".into(),
+        access_key_id: "AKIAEXAMPLE".into(),
+        secret_access_key: SecretString::new("secret"),
+        ..blobkit::provider::s3::Config::default()
+    })
+    .unwrap();
+    assert_eq!(s3.name(), "p-s3");
+    assert!(s3.capabilities().has(Capability::PRESIGN_GET | Capability::PRESIGN_PUT));
+
+    let gdrive = blobkit::provider::gdrive::GDriveDriver::new(blobkit::provider::gdrive::Config {
+        name: "p-gdrive".into(),
+        folder_id: "folder-1".into(),
+        bearer_token: Some(SecretString::new("tok")),
+        ..blobkit::provider::gdrive::Config::default()
+    })
+    .unwrap();
+    assert_eq!(gdrive.name(), "p-gdrive");
+    assert!(gdrive.permanent_deleter().is_some());
+
+    let gcs = blobkit::provider::gcs::GcsDriver::new(blobkit::provider::gcs::Config {
+        name: "p-gcs".into(),
+        bucket: "b".into(),
+        bearer_token: Some(SecretString::new("tok")),
+        ..blobkit::provider::gcs::Config::default()
+    })
+    .unwrap();
+    assert_eq!(gcs.name(), "p-gcs");
+    assert!(gcs.permanent_deleter().is_some());
+
+    let azure = blobkit::provider::azure::AzureDriver::new(blobkit::provider::azure::Config {
+        name: "p-azure".into(),
+        account_name: "acct".into(),
+        container: "c".into(),
+        bearer_token: Some(SecretString::new("tok")),
+        ..blobkit::provider::azure::Config::default()
+    })
+    .unwrap();
+    assert_eq!(azure.name(), "p-azure");
+    assert!(azure.permanent_deleter().is_some());
+
+    let sftp_transport =
+        Arc::new(blobkit::provider::sftp::LocalFsSftpTransport::new(tmp.path().join("sftp")).unwrap());
+    let sftp = blobkit::provider::sftp::SftpDriver::with_transport(
+        blobkit::provider::sftp::Config {
+            name: "p-sftp".into(),
+            host: "sftp.local".into(),
+            user: "u".into(),
+            password: Some(SecretString::new("p")),
+            host_key: Some("ssh-ed25519 AAAATest".into()),
+            ..blobkit::provider::sftp::Config::default()
+        },
+        sftp_transport,
+    )
+    .unwrap();
+    assert_eq!(sftp.name(), "p-sftp");
+    assert!(sftp.capabilities().has(Capability::DIRECT_PUT | Capability::MULTIPART_PUT));
+
+    let webdav = blobkit::provider::webdav::WebDavDriver::new(blobkit::provider::webdav::Config {
+        name: "p-webdav".into(),
+        endpoint: "http://127.0.0.1:8080/dav".into(),
+        ..blobkit::provider::webdav::Config::default()
+    })
+    .unwrap();
+    assert_eq!(webdav.name(), "p-webdav");
+    assert!(webdav.capabilities().has(Capability::DIRECT_PUT | Capability::COPY));
 }
 
 #[tokio::test]

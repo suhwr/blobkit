@@ -77,3 +77,58 @@ async fn sqlite_registry_reads_go_written_rows_and_timestamps() {
     assert!(rec.expires_at.is_some());
     assert!(!rec.legal_hold);
 }
+
+#[tokio::test]
+async fn sqlite_registry_writes_rows_compatible_with_go_schema() {
+    use blobkit::Record;
+    use blobkit::store::sql::sqlx::Row;
+
+    let reg = SqliteRegistry::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+    let mut meta = std::collections::BTreeMap::new();
+    meta.insert("runtime".into(), "rust".into());
+    let now = chrono::Utc::now();
+    let rec = Record {
+        object_id: "01934b6e-rust-to-go-0001".into(),
+        namespace: "docs/invoices".into(),
+        owner_id: "user-7".into(),
+        key: "docs/invoices/2026/inv.pdf".into(),
+        bucket: "prod-bucket".into(),
+        provider: "s3-primary".into(),
+        mime_type: "application/pdf".into(),
+        size: 4096,
+        checksum_sha256: "abcdef0123456789".into(),
+        etag: "\"etag-1\"".into(),
+        original_filename: "inv.pdf".into(),
+        visibility: Visibility::Private,
+        status: LifecycleState::Committed,
+        metadata: meta,
+        legal_hold: true,
+        created_at: now,
+        updated_at: now,
+        ..Record::default()
+    };
+    reg.save(&rec).await.unwrap();
+
+    // Query raw SQLite columns using exact Go column names & verify Go-compatible representations.
+    let row = sqlx::query(
+        "SELECT object_id, namespace, storage_key, visibility, status, metadata, legal_hold, created_at \
+         FROM blobkit_records WHERE object_id = '01934b6e-rust-to-go-0001'",
+    )
+    .fetch_one(reg.pool())
+    .await
+    .unwrap();
+    let vis: String = row.try_get("visibility").unwrap();
+    let status: String = row.try_get("status").unwrap();
+    let meta_json: String = row.try_get("metadata").unwrap();
+    let hold: i64 = row.try_get("legal_hold").unwrap();
+    let created_str: String = row.try_get("created_at").unwrap();
+
+    assert_eq!(vis, "private");
+    assert_eq!(status, "committed");
+    assert_eq!(hold, 1);
+    assert!(meta_json.contains("\"runtime\":\"rust\""));
+    // Must parse cleanly as standard RFC 3339 / Go time.RFC3339Nano
+    assert!(chrono::DateTime::parse_from_rfc3339(&created_str).is_ok());
+}

@@ -36,6 +36,11 @@ impl MemoryLimiter {
         }
     }
 
+    #[must_use]
+    pub const fn max_bytes(&self) -> usize {
+        (self.max_kib as usize).saturating_mul(1024)
+    }
+
     /// Acquires `bytes` from the global memory budget, waiting asynchronously if necessary.
     pub async fn acquire(&self, bytes: usize) -> Result<MemoryPermit> {
         let needed = u32::try_from(bytes.div_ceil(1024))

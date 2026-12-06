@@ -3,7 +3,7 @@
 //! Uses native `TIMESTAMPTZ`, `JSONB`, parameterized `$1..$N` queries via `sqlx::QueryBuilder`,
 //! chunked batching, and atomic transactions for conditional batch hard deletes.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use blobkit_core::error::{Error, Kind, Result};
@@ -12,19 +12,10 @@ use blobkit_core::registry::{Filter, MetadataStore, Record, SessionState, Upload
 use chrono::{DateTime, Utc};
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, postgres::PgRow, types::Json};
 
+use crate::common::{
+    BATCH_CHUNK, SELECT_RECORDS, SELECT_SESSIONS, dedupe_non_empty, push_common_filter_clauses,
+};
 use crate::schema::auto_migrate_postgres;
-
-const SELECT_RECORDS: &str = "SELECT object_id, namespace, owner_id, storage_key, bucket, provider, \
-    mime_type, size, checksum_sha256, etag, original_filename, \
-    visibility, status, metadata, retention_until, expires_at, \
-    legal_hold, client_checksum, created_at, updated_at, deleted_at \
-    FROM blobkit_records";
-
-const SELECT_SESSIONS: &str = "SELECT session_id, object_id, storage_key, bucket, provider, upload_id, \
-    part_size, total_size, status, parts, expires_at, created_at \
-    FROM blobkit_sessions";
-
-const BATCH_CHUNK: usize = 500;
 
 /// PostgreSQL implementation of [`MetadataStore`].
 #[derive(Debug, Clone)]
@@ -146,17 +137,50 @@ impl PostgresRegistry {
             status: SessionState::parse(&status_str).unwrap_or(SessionState::Active),
         })
     }
-}
 
-fn dedupe_non_empty(items: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for s in items {
-        if !s.is_empty() && seen.insert(s.as_str()) {
-            out.push(s.clone());
+    /// Builds the parameterized PostgreSQL `find` query for `filter` (exposed for dialect tests).
+    #[must_use]
+    pub fn build_find_query(filter: &Filter) -> QueryBuilder<Postgres> {
+        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(SELECT_RECORDS);
+        qb.push(" WHERE TRUE");
+        push_common_filter_clauses(&mut qb, filter);
+        if let Some(after) = filter.created_after {
+            qb.push(" AND created_at >= ").push_bind(after);
         }
+        if let Some(before) = filter.created_before {
+            qb.push(" AND created_at <= ").push_bind(before);
+        }
+        if let Some(before) = filter.updated_before {
+            qb.push(" AND updated_at <= ").push_bind(before);
+        }
+        if let Some(before) = filter.deleted_before {
+            qb.push(" AND deleted_at IS NOT NULL AND deleted_at <= ")
+                .push_bind(before);
+        }
+        if let Some(before) = filter.expires_before {
+            qb.push(" AND expires_at IS NOT NULL AND expires_at <= ")
+                .push_bind(before);
+        }
+        if filter.exclude_locked {
+            qb.push(" AND legal_hold = FALSE AND (retention_until IS NULL OR retention_until <= ")
+                .push_bind(Utc::now())
+                .push(")");
+        }
+        if !filter.metadata.is_empty() {
+            qb.push(" AND metadata @> ").push_bind(Json(filter.metadata.clone()));
+        }
+        let limit = if filter.limit == 0 {
+            100i64
+        } else {
+            i64::try_from(filter.limit.min(1000)).unwrap_or(1000)
+        };
+        let offset = i64::try_from(filter.offset).unwrap_or(0);
+        qb.push(" ORDER BY created_at DESC LIMIT ")
+            .push_bind(limit)
+            .push(" OFFSET ")
+            .push_bind(offset);
+        qb
     }
-    out
 }
 
 #[async_trait]
@@ -273,83 +297,7 @@ impl MetadataStore for PostgresRegistry {
     }
 
     async fn find(&self, filter: &Filter) -> Result<Vec<Record>> {
-        let mut qb: QueryBuilder<Postgres> = QueryBuilder::new(SELECT_RECORDS);
-        qb.push(" WHERE TRUE");
-
-        if !filter.object_id.is_empty() {
-            qb.push(" AND object_id = ").push_bind(&filter.object_id);
-        }
-        if !filter.key.is_empty() {
-            qb.push(" AND storage_key = ").push_bind(&filter.key);
-        }
-        if !filter.namespace.is_empty() {
-            qb.push(" AND (namespace = ")
-                .push_bind(&filter.namespace)
-                .push(" OR namespace LIKE ")
-                .push_bind(format!("{}/%", filter.namespace))
-                .push(")");
-        }
-        if !filter.owner_id.is_empty() {
-            qb.push(" AND owner_id = ").push_bind(&filter.owner_id);
-        }
-        if !filter.mime_type.is_empty() {
-            qb.push(" AND mime_type = ").push_bind(&filter.mime_type);
-        }
-        if !filter.original_filename.is_empty() {
-            qb.push(" AND original_filename = ")
-                .push_bind(&filter.original_filename);
-        }
-        if let Some(status) = filter.status {
-            qb.push(" AND status = ").push_bind(status.as_str());
-        }
-        if !filter.provider.is_empty() {
-            qb.push(" AND provider = ").push_bind(&filter.provider);
-        }
-        if !filter.providers.is_empty() {
-            qb.push(" AND provider IN (");
-            let mut sep = qb.separated(", ");
-            for p in &filter.providers {
-                sep.push_bind(p);
-            }
-            sep.push_unseparated(")");
-        }
-        if let Some(after) = filter.created_after {
-            qb.push(" AND created_at >= ").push_bind(after);
-        }
-        if let Some(before) = filter.created_before {
-            qb.push(" AND created_at <= ").push_bind(before);
-        }
-        if let Some(before) = filter.updated_before {
-            qb.push(" AND updated_at <= ").push_bind(before);
-        }
-        if let Some(before) = filter.deleted_before {
-            qb.push(" AND deleted_at IS NOT NULL AND deleted_at <= ")
-                .push_bind(before);
-        }
-        if let Some(before) = filter.expires_before {
-            qb.push(" AND expires_at IS NOT NULL AND expires_at <= ")
-                .push_bind(before);
-        }
-        if filter.exclude_locked {
-            qb.push(" AND legal_hold = FALSE AND (retention_until IS NULL OR retention_until <= ")
-                .push_bind(Utc::now())
-                .push(")");
-        }
-        if !filter.metadata.is_empty() {
-            qb.push(" AND metadata @> ").push_bind(Json(&filter.metadata));
-        }
-
-        let limit = if filter.limit == 0 {
-            100i64
-        } else {
-            i64::try_from(filter.limit.min(1000)).unwrap_or(1000)
-        };
-        let offset = i64::try_from(filter.offset).unwrap_or(0);
-        qb.push(" ORDER BY created_at DESC LIMIT ")
-            .push_bind(limit)
-            .push(" OFFSET ")
-            .push_bind(offset);
-
+        let mut qb = Self::build_find_query(filter);
         let rows = qb
             .build()
             .fetch_all(&self.pool)
@@ -737,5 +685,46 @@ impl MetadataStore for PostgresRegistry {
     async fn close(&self) -> Result<()> {
         self.pool.close().await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema::POSTGRES_MIGRATIONS;
+
+    #[test]
+    fn postgres_find_query_uses_numbered_placeholders_and_jsonb_contains() {
+        let mut meta = BTreeMap::new();
+        meta.insert("tenant".into(), "acme".into());
+        let filter = Filter {
+            namespace: "avatars".into(),
+            status: Some(LifecycleState::Committed),
+            providers: vec!["s3".into(), "r2".into()],
+            exclude_locked: true,
+            metadata: meta,
+            limit: 50,
+            offset: 10,
+            ..Filter::default()
+        };
+        let qb = PostgresRegistry::build_find_query(&filter);
+        let sql_str = qb.sql();
+        let sql = sql_str.as_str();
+        assert!(sql.contains("namespace = $1 OR namespace LIKE $2"), "{sql}");
+        assert!(sql.contains("status = $3"), "{sql}");
+        assert!(sql.contains("provider IN ($4, $5)"), "{sql}");
+        assert!(sql.contains("legal_hold = FALSE"), "{sql}");
+        assert!(sql.contains("metadata @> $7"), "{sql}");
+        assert!(sql.contains("LIMIT $8 OFFSET $9"), "{sql}");
+    }
+
+    #[test]
+    fn postgres_schema_matches_go_tables_and_indexes() {
+        let full = POSTGRES_MIGRATIONS.join("\n");
+        assert!(full.contains("CREATE TABLE IF NOT EXISTS blobkit_records"));
+        assert!(full.contains("CREATE TABLE IF NOT EXISTS blobkit_sessions"));
+        assert!(full.contains("JSONB"));
+        assert!(full.contains("TIMESTAMP WITH TIME ZONE"));
+        assert!(full.contains("idx_blobkit_records_status_expires"));
     }
 }

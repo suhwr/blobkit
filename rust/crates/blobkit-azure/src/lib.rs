@@ -12,15 +12,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use blobkit_core::driver::{Driver, PermanentDeleter};
+use blobkit_core::driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 use blobkit_core::error::{Error, Kind, Result};
+use blobkit_core::http_util::get_condition_headers;
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
     ObjectReader, PresignOptions, PresignedUrl, PutOptions,
 };
 use blobkit_core::secret::SecretString;
-use blobkit_core::size_reader::{SizeReader, read_payload};
+use blobkit_core::size_reader::{SizeReader, read_next_chunk, read_payload_bounded};
 use blobkit_core::types::{ExpectedSize, PartNumber};
 use blobkit_core::url::DEFAULT_PRESIGN_EXPIRY;
 use blobkit_core::xml::{escape_xml, parse_xml};
@@ -31,13 +32,15 @@ use parking_lot::RwLock;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Method;
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncReadExt;
 use tokio_util::io::StreamReader;
 
 type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_API_VERSION: &str = "2020-10-02";
 pub const DEFAULT_ENDPOINT_SUFFIX: &str = "blob.core.windows.net";
+pub const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
+pub const DEFAULT_MAX_SINGLE_PUT_BYTES: usize = 8 * 1024 * 1024;
+pub const MAX_PART_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Azure Blob Storage configuration (`provider/azure/config.go`).
 #[derive(Debug, Clone)]
@@ -46,10 +49,14 @@ pub struct Config {
     pub account_name: String,
     pub account_key: Option<SecretString>,
     pub sas_token: Option<SecretString>,
+    /// Optional Azure AD / Entra ID OAuth2 Bearer token.
+    pub bearer_token: Option<SecretString>,
     pub container: String,
     pub custom_endpoint: String,
     pub public_base_url: String,
     pub api_version: String,
+    pub block_size: usize,
+    pub max_single_put_bytes: usize,
     pub request_timeout: Duration,
 }
 
@@ -60,10 +67,13 @@ impl Default for Config {
             account_name: String::new(),
             account_key: None,
             sas_token: None,
+            bearer_token: None,
             container: String::new(),
             custom_endpoint: String::new(),
             public_base_url: String::new(),
             api_version: DEFAULT_API_VERSION.into(),
+            block_size: DEFAULT_BLOCK_SIZE,
+            max_single_put_bytes: DEFAULT_MAX_SINGLE_PUT_BYTES,
             request_timeout: Duration::from_secs(30),
         }
     }
@@ -258,6 +268,13 @@ impl AzureDriver {
         headers.insert("x-ms-version".into(), self.cfg.api_version.clone());
         if let Some(auth) = self.sign_shared_key(method.as_str(), blob_key, query, &headers, body.len())? {
             headers.insert("authorization".into(), auth);
+        } else if let Some(tok) = &self.cfg.bearer_token
+            && !tok.is_empty()
+        {
+            headers.insert(
+                "authorization".into(),
+                format!("Bearer {}", tok.expose_secret()),
+            );
         }
 
         let url = self.blob_url(blob_key, query);
@@ -396,10 +413,9 @@ impl Driver for AzureDriver {
 
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
-        let _expected = ExpectedSize::from_put_options(opts)?;
-        let data = read_payload(body, opts)
-            .await
-            .map_err(|e| self.err("put", vkey.as_str(), e))?;
+        let expected = ExpectedSize::from_put_options(opts)?;
+        let mut sr = SizeReader::with_expected(body, expected);
+
         let ct = if !opts.content_type.is_empty() {
             opts.content_type.clone()
         } else if !obj.content_type.is_empty() {
@@ -408,33 +424,157 @@ impl Driver for AzureDriver {
             "application/octet-stream".into()
         };
         let meta = if opts.metadata.is_empty() {
-            &obj.metadata
+            obj.metadata.clone()
         } else {
-            &opts.metadata
+            opts.metadata.clone()
         };
+
+        let single_cap = self.cfg.max_single_put_bytes.max(1);
+        let block_size = self.cfg.block_size.max(1);
+        let chunk1 = read_next_chunk(&mut sr, single_cap)
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), e))?;
+        let chunk2 = if chunk1.len() >= single_cap {
+            read_next_chunk(&mut sr, block_size)
+                .await
+                .map_err(|e| self.err("put", vkey.as_str(), e))?
+        } else {
+            Vec::new()
+        };
+
+        if chunk2.is_empty() {
+            let data_len = chunk1.len();
+            let sha = hex::encode(Sha256::digest(&chunk1));
+            let md5_fallback = hex::encode(Md5::digest(&chunk1));
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("x-ms-blob-type".into(), "BlockBlob".into());
+            hdrs.insert("content-type".into(), ct.clone());
+            for (k, v) in &meta {
+                hdrs.insert(format!("x-ms-meta-{}", k.to_ascii_lowercase()), v.clone());
+            }
+            let resp = self
+                .send(
+                    ("put", vkey.as_str()),
+                    Method::PUT,
+                    Some(vkey.as_str()),
+                    &[],
+                    hdrs,
+                    chunk1,
+                )
+                .await?;
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("\"{md5_fallback}\""));
+            let now = Utc::now();
+            let mut stored = obj.clone();
+            stored.bucket.clone_from(&self.cfg.container);
+            stored.size = i64::try_from(data_len).unwrap_or(i64::MAX);
+            stored.content_type = ct;
+            stored.etag = etag;
+            stored.checksum_sha256 = sha;
+            stored.metadata = meta;
+            stored.updated_at = Some(now);
+            stored.created_at.get_or_insert(now);
+            stored.provider.clone_from(&self.cfg.name);
+            stored.status = LifecycleState::Committed;
+            return Ok(stored);
+        }
+
+        // Streaming bounded-memory Block Blob upload (?comp=block -> atomic ?comp=blocklist).
+        let stream_id = uuid::Uuid::new_v4().simple().to_string();
+        let mut block_ids = Vec::new();
+        let mut sha = Sha256::new();
+        let mut total = 0u64;
+        let mut idx: u32 = 1;
+
+        for initial in [chunk1, chunk2] {
+            if initial.is_empty() {
+                continue;
+            }
+            sha.update(&initial);
+            total = total.saturating_add(initial.len() as u64);
+            let bid = B64.encode(format!("blk-{stream_id}-{idx:06}"));
+            self.send(
+                ("put", vkey.as_str()),
+                Method::PUT,
+                Some(vkey.as_str()),
+                &[
+                    ("comp".into(), "block".into()),
+                    ("blockid".into(), bid.clone()),
+                ],
+                BTreeMap::new(),
+                initial,
+            )
+            .await?;
+            block_ids.push(bid);
+            idx = idx.saturating_add(1);
+        }
+        loop {
+            let chunk = read_next_chunk(&mut sr, block_size)
+                .await
+                .map_err(|e| self.err("put", vkey.as_str(), e))?;
+            if chunk.is_empty() {
+                break;
+            }
+            sha.update(&chunk);
+            total = total.saturating_add(chunk.len() as u64);
+            let bid = B64.encode(format!("blk-{stream_id}-{idx:06}"));
+            self.send(
+                ("put", vkey.as_str()),
+                Method::PUT,
+                Some(vkey.as_str()),
+                &[
+                    ("comp".into(), "block".into()),
+                    ("blockid".into(), bid.clone()),
+                ],
+                BTreeMap::new(),
+                chunk,
+            )
+            .await?;
+            block_ids.push(bid);
+            idx = idx.saturating_add(1);
+        }
+
+        let mut xml = String::from(r#"<?xml version="1.0" encoding="utf-8"?><BlockList>"#);
+        for bid in &block_ids {
+            xml.push_str("<Latest>");
+            xml.push_str(&escape_xml(bid));
+            xml.push_str("</Latest>");
+        }
+        xml.push_str("</BlockList>");
         let mut hdrs = BTreeMap::new();
-        hdrs.insert("x-ms-blob-type".into(), "BlockBlob".into());
-        hdrs.insert("content-type".into(), ct.clone());
-        for (k, v) in meta {
+        hdrs.insert("content-type".into(), "application/xml".into());
+        hdrs.insert("x-ms-blob-content-type".into(), ct.clone());
+        for (k, v) in &meta {
             hdrs.insert(format!("x-ms-meta-{}", k.to_ascii_lowercase()), v.clone());
         }
         let resp = self
-            .send(("put", vkey.as_str()), Method::PUT, Some(vkey.as_str()), &[], hdrs, data.clone())
+            .send(
+                ("put", vkey.as_str()),
+                Method::PUT,
+                Some(vkey.as_str()),
+                &[("comp".into(), "blocklist".into())],
+                hdrs,
+                xml.into_bytes(),
+            )
             .await?;
         let etag = resp
             .headers()
             .get("etag")
             .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("\"{}\"", hex::encode(Md5::digest(&data))));
+            .unwrap_or("")
+            .to_owned();
         let now = Utc::now();
         let mut stored = obj.clone();
         stored.bucket.clone_from(&self.cfg.container);
-        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        stored.size = i64::try_from(total).unwrap_or(i64::MAX);
         stored.content_type = ct;
         stored.etag = etag;
-        stored.checksum_sha256 = hex::encode(Sha256::digest(&data));
-        stored.metadata = meta.clone();
+        stored.checksum_sha256 = hex::encode(sha.finalize());
+        stored.metadata = meta;
         stored.updated_at = Some(now);
         stored.created_at.get_or_insert(now);
         stored.provider.clone_from(&self.cfg.name);
@@ -445,26 +585,8 @@ impl Driver for AzureDriver {
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
         let vkey = ValidatedKey::parse(key)?;
         let mut hdrs = BTreeMap::new();
-        if !opts.range.is_empty() {
-            hdrs.insert("range".into(), opts.range.clone());
-        }
-        if !opts.if_match.is_empty() {
-            hdrs.insert("if-match".into(), opts.if_match.clone());
-        }
-        if !opts.if_none_match.is_empty() {
-            hdrs.insert("if-none-match".into(), opts.if_none_match.clone());
-        }
-        if let Some(t) = opts.if_modified_since {
-            hdrs.insert(
-                "if-modified-since".into(),
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
-        }
-        if let Some(t) = opts.if_unmodified_since {
-            hdrs.insert(
-                "if-unmodified-since".into(),
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
+        for (k, v) in get_condition_headers(opts) {
+            hdrs.insert(k.to_owned(), v);
         }
         let resp = self
             .send(("get", vkey.as_str()), Method::GET, Some(vkey.as_str()), &[], hdrs, Vec::new())
@@ -517,14 +639,24 @@ impl Driver for AzureDriver {
         }
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err("delete_batch", "", Error::new(Kind::Other, errs.join("; "))))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -659,11 +791,17 @@ impl Driver for AzureDriver {
                 _ => return Err(self.err("upload_part", vkey.as_str(), Kind::SessionNotFound)),
             }
         }
-        let mut sr = SizeReader::new(body, Some(exact));
-        let mut data = Vec::new();
-        sr.read_to_end(&mut data)
-            .await
-            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+        let data = read_payload_bounded(
+            body,
+            &PutOptions {
+                size: i64::try_from(exact).unwrap_or(i64::MAX),
+                explicit_size: true,
+                ..PutOptions::default()
+            },
+            MAX_PART_MEMORY_BYTES,
+        )
+        .await
+        .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
         let block_id = B64.encode(format!("blk-{upload_id}-{:05}", pnum.get()));
         let etag = format!("\"{}\"", hex::encode(Md5::digest(&data)));
         let _ = self
@@ -762,9 +900,17 @@ impl Driver for AzureDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        let _ = ValidatedKey::parse(key)?;
-        self.sessions.write().remove(upload_id);
-        Ok(())
+        let vkey = ValidatedKey::parse(key)?;
+        if upload_id.is_empty() {
+            return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
+        }
+        let mut map = self.sessions.write();
+        if map.get(upload_id).is_some_and(|s| s.key == vkey) {
+            map.remove(upload_id);
+            Ok(())
+        } else {
+            Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound))
+        }
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
@@ -817,13 +963,27 @@ impl PermanentDeleter for AzureDriver {
         }
     }
 
-    async fn permanent_delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.permanent_delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.permanent_delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err(
+                "permanent_delete_batch",
+                "",
+                Error::new(Kind::Other, errs.join("; ")),
+            ))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 }

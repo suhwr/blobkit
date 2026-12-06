@@ -17,7 +17,9 @@ use tokio::io::{AsyncRead, ReadBuf};
 
 use blobkit_core::driver::Driver;
 use blobkit_core::error::Kind;
-use blobkit_core::object::{Capability, GetOptions, ListOptions, Object, PutOptions, body};
+use blobkit_core::object::{
+    Capability, GetOptions, ListOptions, Object, PresignOptions, PutOptions, body,
+};
 
 /// Go `DriverContractOptions`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -247,8 +249,9 @@ where
                     .await
                     .expect("Put");
             }
-            let deleted = d.delete_batch(&keys).await.expect("DeleteBatch");
-            assert!(!deleted.is_empty(), "deleted keys not reported");
+            let outcome = d.delete_batch(&keys).await;
+            assert!(outcome.error.is_none(), "DeleteBatch: {:?}", outcome.error);
+            assert!(!outcome.deleted.is_empty(), "deleted keys not reported");
             for k in &keys {
                 expect_kind(
                     d.head(k).await,
@@ -256,6 +259,23 @@ where
                     "Head after batch delete",
                 );
             }
+            // Partial-failure contract (docs/driver_contract.md §3):
+            // 1 valid key + 1 invalid key must return BOTH the valid deleted key AND an error.
+            let valid_k = "contract-tests/batch_partial_ok.txt".to_owned();
+            d.put(&Object::at(&valid_k), body("ok"), &PutOptions::default())
+                .await
+                .expect("Put partial");
+            let partial = d
+                .delete_batch(&[valid_k.clone(), "../escape.txt".to_owned()])
+                .await;
+            assert!(
+                partial.deleted.contains(&valid_k),
+                "partial delete_batch must report confirmed deleted keys alongside error: {partial:?}"
+            );
+            assert!(
+                partial.error.is_some(),
+                "partial delete_batch must report aggregated error for invalid key"
+            );
         }
     }
 
@@ -398,6 +418,55 @@ where
             d.abort_multipart(abort_key, &aid)
                 .await
                 .expect("AbortMultipart");
+            // docs/driver_contract.md §5: aborting an unknown or already-aborted upload MUST fail.
+            expect_kind(
+                d.abort_multipart(abort_key, &aid).await,
+                &[Kind::SessionNotFound, Kind::MultipartInvalidState],
+                "double AbortMultipart",
+            );
+            expect_kind(
+                d.abort_multipart(abort_key, "nonexistent-upload-session").await,
+                &[Kind::SessionNotFound, Kind::MultipartInvalidState],
+                "unknown AbortMultipart",
+            );
+        }
+    }
+
+    // Contract_Presign (docs/governance.md §1.2 Behavioral Capability Rule)
+    {
+        let d = factory();
+        let has_get = d.capabilities().has(Capability::PRESIGN_GET);
+        let has_put = d.capabilities().has(Capability::PRESIGN_PUT);
+        if ran("Presign", !opt.skip_presign && (has_get || has_put), &mut rep) {
+            let key = "contract-tests/presign_target.txt";
+            let now = chrono::Utc::now();
+            let po = PresignOptions {
+                expiry: Some(Duration::from_secs(300)),
+                content_type: "text/plain".into(),
+                ..PresignOptions::default()
+            };
+            if has_get {
+                let u = d.presign_get(key, &po).await.expect("PresignGet");
+                assert!(
+                    u.url.starts_with("http://") || u.url.starts_with("https://"),
+                    "invalid presign_get URL: {}",
+                    u.url
+                );
+                assert_eq!(u.method, "GET");
+                assert!(u.expires_at > now);
+                assert!(u.url.contains("presign_target.txt"));
+            }
+            if has_put {
+                let u = d.presign_put(key, &po).await.expect("PresignPut");
+                assert!(
+                    u.url.starts_with("http://") || u.url.starts_with("https://"),
+                    "invalid presign_put URL: {}",
+                    u.url
+                );
+                assert_eq!(u.method, "PUT");
+                assert!(u.expires_at > now);
+                assert!(u.url.contains("presign_target.txt"));
+            }
         }
     }
 

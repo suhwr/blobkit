@@ -14,15 +14,16 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use base64::Engine as _;
-use blobkit_core::driver::{Driver, PermanentDeleter};
+use blobkit_core::driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 use blobkit_core::error::{Error, Kind, Result};
+use blobkit_core::http_util::get_condition_headers;
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
     ObjectReader, PresignOptions, PresignedUrl, PutOptions,
 };
 use blobkit_core::secret::SecretString;
-use blobkit_core::size_reader::{SizeReader, read_payload};
+use blobkit_core::size_reader::{SizeReader, read_next_chunk};
 use blobkit_core::types::{ExpectedSize, PartNumber};
 use blobkit_core::url::DEFAULT_PRESIGN_EXPIRY;
 use blobkit_core::xml::{escape_xml, parse_xml};
@@ -183,9 +184,10 @@ impl S3Driver {
         obj_key: Option<&str>,
         query: &[(String, String)],
         extra_headers: &BTreeMap<String, String>,
-        body_bytes: Vec<u8>,
+        body_bytes: impl Into<bytes::Bytes>,
     ) -> Result<reqwest::Response> {
         let (op, key) = op_key;
+        let body_bytes: bytes::Bytes = body_bytes.into();
         let (host, path) = self.endpoint_for(obj_key);
         let payload_hash = hex::encode(Sha256::digest(&body_bytes));
         let full_path = sigv4::canonical_uri(&path);
@@ -303,9 +305,12 @@ impl S3Driver {
         }
     }
 
-    async fn delete_objects_xml(&self, entries: &[(String, Option<String>)]) -> Result<Vec<String>> {
+    async fn delete_objects_xml(
+        &self,
+        entries: &[(String, Option<String>)],
+    ) -> Result<(Vec<String>, Vec<String>)> {
         if entries.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         let mut xml = String::from(r#"<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>false</Quiet>"#);
         for (k, vid) in entries {
@@ -343,22 +348,29 @@ impl S3Driver {
             .await
             .map_err(|e| self.err("delete_batch", "", Error::new(Kind::Other, e.to_string())))?;
         let mut deleted = Vec::new();
+        let mut key_errors = Vec::new();
         if let Ok(root) = parse_xml(&text) {
             for node in root.children_named("Deleted") {
                 if let Some(k) = node.child_text("Key") {
                     deleted.push(k.to_owned());
                 }
             }
+            for node in root.children_named("Error") {
+                let k = node.child_text("Key").unwrap_or("");
+                let code = node.child_text("Code").unwrap_or("Error");
+                let msg = node.child_text("Message").unwrap_or("");
+                key_errors.push(format!("{k}: {code} {msg}"));
+            }
         }
-        if deleted.is_empty() {
-            // If server returned empty success body, treat all requested keys as deleted.
+        if deleted.is_empty() && key_errors.is_empty() {
+            // If server returned empty success body with zero errors, treat requested keys as deleted.
             for (k, _) in entries {
                 if !deleted.contains(k) {
                     deleted.push(k.clone());
                 }
             }
         }
-        Ok(deleted)
+        Ok((deleted, key_errors))
     }
 
     async fn list_versions_for_key(&self, key: &str) -> Result<Vec<(String, Option<String>)>> {
@@ -443,14 +455,13 @@ impl Driver for S3Driver {
 
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
-        let _expected = ExpectedSize::from_put_options(opts)?;
-        let data = read_payload(body, opts)
-            .await
-            .map_err(|e| self.err("put", vkey.as_str(), e))?;
-        let _permit = self.limiter.acquire(data.len().max(1)).await?;
+        let expected = ExpectedSize::from_put_options(opts)?;
+        let mut sr = SizeReader::with_expected(body, expected);
 
-        let sha = hex::encode(Sha256::digest(&data));
-        let mut hdrs = BTreeMap::new();
+        let max_mem = self.limiter.max_bytes().max(1);
+        let threshold = self.cfg.multipart_threshold.max(1).min(max_mem);
+        let part_size = self.cfg.multipart_part_size.max(1).min(max_mem);
+
         let ct = if !opts.content_type.is_empty() {
             opts.content_type.clone()
         } else if !obj.content_type.is_empty() {
@@ -458,47 +469,140 @@ impl Driver for S3Driver {
         } else {
             "application/octet-stream".into()
         };
-        hdrs.insert("content-type".into(), ct.clone());
         let meta = if opts.metadata.is_empty() {
-            &obj.metadata
+            obj.metadata.clone()
         } else {
-            &opts.metadata
+            opts.metadata.clone()
         };
-        for (k, v) in meta {
-            hdrs.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
-        }
-        if !opts.cache_control.is_empty() {
-            hdrs.insert("cache-control".into(), opts.cache_control.clone());
-        }
-        if !opts.content_disposition.is_empty() {
-            hdrs.insert("content-disposition".into(), opts.content_disposition.clone());
+
+        // Pre-acquire memory budget BEFORE reading chunk 1 + 1 probe byte.
+        let probe_limit = threshold.saturating_add(1).min(max_mem);
+        let effective_threshold = probe_limit.saturating_sub(1).max(1);
+        let permit1 = self.limiter.acquire(probe_limit).await?;
+        let mut chunk1 = read_next_chunk(&mut sr, probe_limit)
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), e))?;
+
+        if chunk1.len() <= effective_threshold {
+            // Single-shot PUT (zero-copy via bytes::Bytes).
+            let data_len = chunk1.len();
+            let sha = hex::encode(Sha256::digest(&chunk1));
+            let md5_fallback = hex::encode(Md5::digest(&chunk1));
+            let mut hdrs = BTreeMap::new();
+            hdrs.insert("content-type".into(), ct.clone());
+            for (k, v) in &meta {
+                hdrs.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
+            }
+            if !opts.cache_control.is_empty() {
+                hdrs.insert("cache-control".into(), opts.cache_control.clone());
+            }
+            if !opts.content_disposition.is_empty() {
+                hdrs.insert("content-disposition".into(), opts.content_disposition.clone());
+            }
+
+            let resp = self
+                .send_signed(
+                    ("put", vkey.as_str()),
+                    Method::PUT,
+                    Some(vkey.as_str()),
+                    &[],
+                    &hdrs,
+                    chunk1,
+                )
+                .await?;
+            drop(permit1);
+
+            let etag = resp
+                .headers()
+                .get("etag")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("\"{md5_fallback}\""));
+            let now = Utc::now();
+            let mut stored = obj.clone();
+            stored.bucket.clone_from(&self.cfg.bucket);
+            stored.size = i64::try_from(data_len).unwrap_or(i64::MAX);
+            stored.content_type = ct;
+            stored.etag = etag;
+            stored.checksum_sha256 = sha;
+            stored.metadata = meta;
+            stored.updated_at = Some(now);
+            stored.created_at.get_or_insert(now);
+            stored.provider.clone_from(&self.cfg.name);
+            stored.status = LifecycleState::Committed;
+            return Ok(stored);
         }
 
-        let resp = self
-            .send_signed(
-                ("put", vkey.as_str()),
-                Method::PUT,
-                Some(vkey.as_str()),
-                &[],
-                &hdrs,
-                data.clone(),
-            )
+        // Stream exceeds threshold: split off the 1 probe byte and stream via S3 Multipart Upload.
+        let mut carry = chunk1.split_off(effective_threshold);
+        let upload_id = self.create_multipart(obj, opts).await?;
+        let mut abort_guard = S3MultipartAbortGuard {
+            armed: true,
+            http: self.http.clone(),
+            creds: self.creds.clone(),
+            scheme: self.scheme.clone(),
+            endpoint: self.endpoint_for(Some(vkey.as_str())),
+            upload_id: upload_id.clone(),
+        };
+
+        let mut sha = Sha256::new();
+        let mut total_bytes = 0u64;
+        let mut completed = Vec::new();
+        let mut part_no: i32 = 1;
+
+        // Upload part 1 and release permit1 immediately before acquiring subsequent part permits.
+        sha.update(&chunk1);
+        let p1_len = chunk1.len();
+        total_bytes = total_bytes.saturating_add(p1_len as u64);
+        let etag1 = self
+            .send_part_bytes(vkey.as_str(), &upload_id, part_no, chunk1)
             .await?;
+        drop(permit1);
+        completed.push(CompletedPart {
+            part_number: part_no,
+            etag: etag1,
+            size: i64::try_from(p1_len).unwrap_or(i64::MAX),
+        });
+        part_no = part_no.saturating_add(1);
 
-        let etag = resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("\"{}\"", hex::encode(Md5::digest(&data))));
+        // Pre-acquire MemoryLimiter permit BEFORE reading each subsequent part chunk.
+        loop {
+            let permit = self.limiter.acquire(part_size).await?;
+            let rem = part_size.saturating_sub(carry.len());
+            let mut next = std::mem::take(&mut carry);
+            if rem > 0 {
+                let more = read_next_chunk(&mut sr, rem)
+                    .await
+                    .map_err(|e| self.err("put", vkey.as_str(), e))?;
+                next.extend_from_slice(&more);
+            }
+            if next.is_empty() {
+                drop(permit);
+                break;
+            }
+            sha.update(&next);
+            let plen = next.len();
+            total_bytes = total_bytes.saturating_add(plen as u64);
+            let etag = self
+                .send_part_bytes(vkey.as_str(), &upload_id, part_no, next)
+                .await?;
+            drop(permit);
+            completed.push(CompletedPart {
+                part_number: part_no,
+                etag,
+                size: i64::try_from(plen).unwrap_or(i64::MAX),
+            });
+            part_no = part_no.saturating_add(1);
+        }
+
+        let mut stored = self.complete_multipart(obj, &upload_id, &completed).await?;
+        abort_guard.armed = false;
         let now = Utc::now();
-        let mut stored = obj.clone();
         stored.bucket.clone_from(&self.cfg.bucket);
-        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        stored.size = i64::try_from(total_bytes).unwrap_or(i64::MAX);
         stored.content_type = ct;
-        stored.etag = etag;
-        stored.checksum_sha256 = sha;
-        stored.metadata = meta.clone();
+        stored.checksum_sha256 = hex::encode(sha.finalize());
+        stored.metadata = meta;
         stored.updated_at = Some(now);
         stored.created_at.get_or_insert(now);
         stored.provider.clone_from(&self.cfg.name);
@@ -509,26 +613,8 @@ impl Driver for S3Driver {
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
         let vkey = ValidatedKey::parse(key)?;
         let mut hdrs = BTreeMap::new();
-        if !opts.range.is_empty() {
-            hdrs.insert("range".into(), opts.range.clone());
-        }
-        if !opts.if_match.is_empty() {
-            hdrs.insert("if-match".into(), opts.if_match.clone());
-        }
-        if !opts.if_none_match.is_empty() {
-            hdrs.insert("if-none-match".into(), opts.if_none_match.clone());
-        }
-        if let Some(t) = opts.if_modified_since {
-            hdrs.insert(
-                "if-modified-since".into(),
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
-        }
-        if let Some(t) = opts.if_unmodified_since {
-            hdrs.insert(
-                "if-unmodified-since".into(),
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
+        for (k, v) in get_condition_headers(opts) {
+            hdrs.insert(k.to_owned(), v);
         }
 
         let resp = self
@@ -591,20 +677,34 @@ impl Driver for S3Driver {
         }
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return BatchDeleteOutcome::ok(Vec::new());
         }
         let mut entries = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            entries.push((vk.into_inner(), None));
+            match ValidatedKey::parse(k) {
+                Ok(vk) => entries.push((vk.into_inner(), None)),
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
         let mut deleted = Vec::new();
         for chunk in entries.chunks(1000) {
-            deleted.extend(self.delete_objects_xml(chunk).await?);
+            match self.delete_objects_xml(chunk).await {
+                Ok((d, kerrs)) => {
+                    deleted.extend(d);
+                    errs.extend(kerrs);
+                }
+                Err(e) => errs.push(e.to_string()),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err("delete_batch", "", Error::new(Kind::Other, errs.join("; "))))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -820,32 +920,16 @@ impl Driver for S3Driver {
         let pnum = PartNumber::from_i32(part_number)?;
         let exact = u64::try_from(size)
             .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SizeMismatch))?;
+        let reserve = usize::try_from(exact).unwrap_or(usize::MAX).max(1);
+        let _permit = self.limiter.acquire(reserve).await?;
         let mut sr = SizeReader::new(body, Some(exact));
         let mut data = Vec::new();
         sr.read_to_end(&mut data)
             .await
             .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
-        let _permit = self.limiter.acquire(data.len().max(1)).await?;
 
-        let resp = self
-            .send_signed(
-                ("upload_part", vkey.as_str()),
-                Method::PUT,
-                Some(vkey.as_str()),
-                &[
-                    ("partNumber".into(), pnum.get().to_string()),
-                    ("uploadId".into(), upload_id.to_owned()),
-                ],
-                &BTreeMap::new(),
-                data,
-            )
-            .await?;
-        Ok(resp
-            .headers()
-            .get("etag")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_owned())
+        self.send_part_bytes(vkey.as_str(), upload_id, pnum.as_i32(), data)
+            .await
     }
 
     async fn complete_multipart(
@@ -920,7 +1004,7 @@ impl Driver for S3Driver {
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
         let vkey = ValidatedKey::parse(key)?;
         if upload_id.is_empty() {
-            return Ok(());
+            return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
         }
         match self
             .send_signed(
@@ -934,7 +1018,9 @@ impl Driver for S3Driver {
             .await
         {
             Ok(_) => Ok(()),
-            Err(e) if e.is(Kind::SessionNotFound) || e.is(Kind::ObjectNotFound) => Ok(()),
+            Err(e) if e.is(Kind::ObjectNotFound) => {
+                Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound))
+            }
             Err(e) => Err(e),
         }
     }
@@ -997,29 +1083,148 @@ impl PermanentDeleter for S3Driver {
         if versions.is_empty() {
             return self.delete(vkey.as_str()).await;
         }
-        let _ = self.delete_objects_xml(&versions).await?;
+        let (_, kerrs) = self.delete_objects_xml(&versions).await?;
+        if !kerrs.is_empty() {
+            return Err(self.err(
+                "permanent_delete",
+                vkey.as_str(),
+                Error::new(Kind::Other, kerrs.join("; ")),
+            ));
+        }
         Ok(())
     }
 
-    async fn permanent_delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return BatchDeleteOutcome::ok(Vec::new());
         }
         let mut all_versions = Vec::new();
         let mut validated = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            let vs = self.list_versions_for_key(vk.as_str()).await?;
-            if vs.is_empty() {
-                all_versions.push((vk.as_str().to_owned(), None));
-            } else {
-                all_versions.extend(vs);
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.list_versions_for_key(vk.as_str()).await {
+                    Ok(vs) => {
+                        if vs.is_empty() {
+                            all_versions.push((vk.as_str().to_owned(), None));
+                        } else {
+                            all_versions.extend(vs);
+                        }
+                        validated.push(vk.into_inner());
+                    }
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
             }
-            validated.push(vk.into_inner());
         }
+        let mut deleted = Vec::new();
         for chunk in all_versions.chunks(1000) {
-            let _ = self.delete_objects_xml(chunk).await?;
+            match self.delete_objects_xml(chunk).await {
+                Ok((d, kerrs)) => {
+                    for dk in d {
+                        if !deleted.contains(&dk) {
+                            deleted.push(dk);
+                        }
+                    }
+                    errs.extend(kerrs);
+                }
+                Err(e) => errs.push(e.to_string()),
+            }
         }
-        Ok(validated)
+        if deleted.is_empty() && errs.is_empty() {
+            deleted = validated;
+        }
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err(
+                "permanent_delete_batch",
+                "",
+                Error::new(Kind::Other, errs.join("; ")),
+            ))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
+    }
+}
+
+/// RAII guard that spawns an S3 `AbortMultipartUpload` if an auto-multipart `put` fails or is dropped.
+struct S3MultipartAbortGuard {
+    armed: bool,
+    http: reqwest::Client,
+    creds: Credentials,
+    scheme: String,
+    endpoint: (String, String),
+    upload_id: String,
+}
+
+impl Drop for S3MultipartAbortGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let http = self.http.clone();
+        let creds = self.creds.clone();
+        let scheme = self.scheme.clone();
+        let (host, path) = self.endpoint.clone();
+        let upload_id = self.upload_id.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let query = vec![("uploadId".into(), upload_id)];
+                let empty_hash = hex::encode(Sha256::digest(b""));
+                if let Ok(signed) = sign_headers(
+                    &creds,
+                    &SignRequest {
+                        method: "DELETE",
+                        host: &host,
+                        path: &path,
+                        query: &query,
+                        extra_headers: &BTreeMap::new(),
+                        payload_sha256: &empty_hash,
+                        now: Utc::now(),
+                    },
+                ) {
+                    let url = format!(
+                        "{scheme}://{host}{}?{}",
+                        sigv4::canonical_uri(&path),
+                        sigv4::canonical_query(&query)
+                    );
+                    let mut req = http.delete(&url);
+                    for (k, v) in signed {
+                        req = req.header(k.as_str(), v.as_str());
+                    }
+                    let _ = req.send().await;
+                }
+            });
+        }
+    }
+}
+
+impl S3Driver {
+    async fn send_part_bytes(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        data: Vec<u8>,
+    ) -> Result<String> {
+        let resp = self
+            .send_signed(
+                ("upload_part", key),
+                Method::PUT,
+                Some(key),
+                &[
+                    ("partNumber".into(), part_number.to_string()),
+                    ("uploadId".into(), upload_id.to_owned()),
+                ],
+                &BTreeMap::new(),
+                data,
+            )
+            .await?;
+        Ok(resp
+            .headers()
+            .get("etag")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned())
     }
 }

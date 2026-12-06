@@ -11,6 +11,7 @@ pub mod cache;
 pub mod client;
 pub mod driver;
 pub mod error;
+pub mod http_util;
 pub mod key;
 pub mod keyed_mutex;
 pub mod keygen;
@@ -36,10 +37,9 @@ pub mod xml;
 pub use bucket::Bucket;
 pub use cache::{Cache, EpochFencedCache, LruCache};
 pub use client::{
-    BatchDeleteOutcome, Client, ClientBuilder, DEFAULT_CACHE_TTL, DEFAULT_NEGATIVE_CACHE_TTL,
-    ReconciliationReport,
+    Client, ClientBuilder, DEFAULT_CACHE_TTL, DEFAULT_NEGATIVE_CACHE_TTL, ReconciliationReport,
 };
-pub use driver::{Driver, PermanentDeleter};
+pub use driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 pub use error::{
     Error, Kind, Result, RetryClass, format_error, is_not_found, is_permanent,
     is_precondition_failed, is_provider_unavailable, is_quota_exceeded, is_security_violation,
@@ -71,10 +71,11 @@ pub use registry::{
     Filter, MemoryRegistry, MetadataStore, Record, SessionState, UploadSession,
 };
 pub use router::{
-    CapabilityRouter, CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, FailoverConfig,
-    FailoverRouter, FixedRouter, FleetCircuitSpec, FleetFailoverSpec, FleetRoutingConfig,
-    NamespaceRouter, RouteContext, Router, RoutingStrategy, Tier, TierTarget, TieredRouter,
-    WeightedRouter, WeightedTarget, build_fleet_router,
+    CapabilityRouter, CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, Clock,
+    FailoverConfig, FailoverRouter, FixedRouter, FleetCircuitSpec, FleetConfig, FleetFailoverSpec,
+    FleetProviderSpec, FleetRoutingConfig, ManualClock, NamespaceRouter, RouteContext, Router,
+    RoutingStrategy, SystemClock, Tier, TierTarget, TieredRouter, WeightedRouter, WeightedTarget,
+    build_fleet_router,
 };
 pub use secret::SecretString;
 pub use seeker::RangeSeeker;

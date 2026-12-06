@@ -1,5 +1,6 @@
 //! Go-compatible SQLite and PostgreSQL [`blobkit_core::MetadataStore`] implementations.
 
+pub mod common;
 pub mod schema;
 pub mod time_compat;
 

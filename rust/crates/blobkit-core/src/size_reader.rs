@@ -149,6 +149,33 @@ pub async fn read_payload_bounded(
     Ok(v)
 }
 
+/// Reads up to `max_chunk` bytes from `reader`, returning an empty `Vec` only at EOF.
+///
+/// Guarantees bounded `O(max_chunk)` peak allocation per call so streaming multipart and resumable
+/// upload drivers never buffer unbounded streams in RAM.
+pub async fn read_next_chunk<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_chunk: usize,
+) -> std::io::Result<Vec<u8>> {
+    let cap = max_chunk.max(1);
+    let mut out = Vec::with_capacity(cap.min(64 * 1024));
+    let mut scratch = [0u8; 32 * 1024];
+    while out.len() < cap {
+        let want = cap.saturating_sub(out.len()).min(scratch.len());
+        let Some(buf_slice) = scratch.get_mut(..want) else {
+            break;
+        };
+        let n = reader.read(buf_slice).await?;
+        if n == 0 {
+            break;
+        }
+        if let Some(filled) = scratch.get(..n) {
+            out.extend_from_slice(filled);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

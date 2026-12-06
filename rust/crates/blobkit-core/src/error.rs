@@ -289,7 +289,10 @@ pub fn is_transient(err: &Error) -> bool {
     }
     if matches!(
         err.kind,
-        Kind::ProviderUnavailable | Kind::RateLimited | Kind::DeadlineExceeded
+        Kind::ProviderUnavailable
+            | Kind::RateLimited
+            | Kind::DeadlineExceeded
+            | Kind::QuotaExceeded
     ) {
         return true;
     }
@@ -401,6 +404,10 @@ mod tests {
         assert!(is_transient(&Kind::RateLimited.into()));
         assert!(!is_permanent(&Kind::QuotaExceeded.into()));
         assert!(is_transient(&Kind::QuotaExceeded.into()));
+        assert!(is_transient(&Error::new(
+            Kind::QuotaExceeded,
+            "507 insufficient storage"
+        )));
         assert!(!is_permanent(&Kind::SessionNotFound.into()));
         assert!(!is_transient(&Kind::SessionNotFound.into()));
         assert!(!is_transient(&Kind::Canceled.into()));

@@ -9,10 +9,13 @@ pub mod tiered;
 pub mod weighted;
 
 pub use capability::CapabilityRouter;
-pub use circuit::{CircuitBreakerConfig, CircuitBreakerRouter, CircuitState};
+pub use circuit::{
+    CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, Clock, ManualClock, SystemClock,
+};
 pub use failover::{FailoverConfig, FailoverRouter};
 pub use fleet::{
-    FleetCircuitSpec, FleetFailoverSpec, FleetRoutingConfig, RoutingStrategy, build_fleet_router,
+    FleetCircuitSpec, FleetConfig, FleetFailoverSpec, FleetProviderSpec, FleetRoutingConfig,
+    RoutingStrategy, build_fleet_router,
 };
 pub use namespace::NamespaceRouter;
 pub use tiered::{Tier, TierTarget, TieredRouter};

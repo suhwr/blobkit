@@ -12,5 +12,5 @@ async fn memory_driver_passes_contract() {
     )
     .await;
     assert_eq!(rep.ran.len(), 13, "{rep:?}");
-    assert!(rep.skipped.is_empty(), "{rep:?}");
+    assert_eq!(rep.skipped, vec!["Presign"], "{rep:?}");
 }

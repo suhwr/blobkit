@@ -460,7 +460,13 @@ async fn handle_object(
         axum::http::Method::DELETE => {
             let mut st = state.write();
             if let Some(uid) = q.get("uploadId") {
-                st.uploads.remove(uid);
+                if st.uploads.remove(uid).is_none() {
+                    return (
+                        StatusCode::NOT_FOUND,
+                        "<Error><Code>NoSuchUpload</Code></Error>",
+                    )
+                        .into_response();
+                }
                 return StatusCode::NO_CONTENT.into_response();
             }
             st.objects.remove(&key);
@@ -494,8 +500,41 @@ async fn s3_driver_passes_full_13_contract_suite_and_versioned_permanent_delete(
         ContractOptions::default(),
     )
     .await;
-    assert_eq!(rep.ran.len(), 13, "{rep:?}");
+    assert_eq!(rep.ran.len(), 14, "{rep:?}");
     assert!(rep.skipped.is_empty());
+
+    // Verify S3 automatic streaming multipart upload when payload exceeds multipart_threshold.
+    let stream_drv = S3Driver::new(Config {
+        name: "s3-stream".into(),
+        endpoint: endpoint.clone(),
+        region: "us-east-1".into(),
+        bucket: "test-bucket".into(),
+        access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+        secret_access_key: SecretString::from("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        use_path_style: true,
+        multipart_threshold: 1024,
+        multipart_part_size: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+    let big_payload = vec![b'S'; 3500];
+    let stored_big = stream_drv
+        .put(
+            &Object::at("streamed/big.bin"),
+            body(big_payload.clone()),
+            &PutOptions::sized(big_payload.len()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored_big.size, 3500);
+    let got_big = stream_drv
+        .get("streamed/big.bin", &blobkit_core::GetOptions::default())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(got_big, big_payload);
 
     // Verify PermanentDeleter purges ALL object versions
     let drv = S3Driver::new(Config {

@@ -333,6 +333,34 @@ async fn azure_driver_passes_full_13_contract_suite() {
         ContractOptions::default(),
     )
     .await;
-    assert_eq!(rep.ran.len(), 13, "{rep:?}");
+    assert_eq!(rep.ran.len(), 14, "{rep:?}");
     assert!(rep.skipped.is_empty());
+
+    // Verify streaming BlockList upload when payload exceeds max_single_put_bytes + Bearer auth.
+    use blobkit_core::{Driver, Object, PutOptions, body};
+    let stream_drv = AzureDriver::new(Config {
+        name: "azure-stream".into(),
+        account_name: "devstoreaccount1".into(),
+        bearer_token: Some(SecretString::from("entra-oauth2-bearer-token")),
+        container: "blobs".into(),
+        custom_endpoint: endpoint.clone(),
+        max_single_put_bytes: 1024,
+        block_size: 1024,
+        ..Config::default()
+    })
+    .unwrap();
+    let big = vec![b'A'; 3200];
+    let put = stream_drv
+        .put(&Object::at("chunked/big.bin"), body(big.clone()), &PutOptions::sized(big.len()))
+        .await
+        .unwrap();
+    assert_eq!(put.size, 3200);
+    let got = stream_drv
+        .get("chunked/big.bin", &GetOptions::default())
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    assert_eq!(got, big);
 }

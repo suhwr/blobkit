@@ -3,7 +3,7 @@
 //! Uses strictly parameterized queries (`sqlx::QueryBuilder`), chunked batch operations (500),
 //! atomic transactions for conditional batch purge, and Go-compatible schema & timestamps.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 
 use async_trait::async_trait;
 use blobkit_core::error::{Error, Kind, Result};
@@ -12,20 +12,11 @@ use blobkit_core::registry::{Filter, MetadataStore, Record, SessionState, Upload
 use chrono::{DateTime, Utc};
 use sqlx::{QueryBuilder, Row, Sqlite, SqlitePool, sqlite::SqliteRow};
 
+use crate::common::{
+    BATCH_CHUNK, SELECT_RECORDS, SELECT_SESSIONS, dedupe_non_empty, push_common_filter_clauses,
+};
 use crate::schema::auto_migrate_sqlite;
 use crate::time_compat::{format_sqlite_ts, parse_sqlite_opt_ts, parse_sqlite_ts};
-
-const SELECT_RECORDS: &str = "SELECT object_id, namespace, owner_id, storage_key, bucket, provider, \
-    mime_type, size, checksum_sha256, etag, original_filename, \
-    visibility, status, metadata, retention_until, expires_at, \
-    legal_hold, client_checksum, created_at, updated_at, deleted_at \
-    FROM blobkit_records";
-
-const SELECT_SESSIONS: &str = "SELECT session_id, object_id, storage_key, bucket, provider, upload_id, \
-    part_size, total_size, status, parts, expires_at, created_at \
-    FROM blobkit_sessions";
-
-const BATCH_CHUNK: usize = 500;
 
 /// SQLite implementation of [`MetadataStore`].
 #[derive(Debug, Clone)]
@@ -142,17 +133,6 @@ impl SqliteRegistry {
             status: SessionState::parse(&status_str).unwrap_or(SessionState::Active),
         })
     }
-}
-
-fn dedupe_non_empty(items: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for s in items {
-        if !s.is_empty() && seen.insert(s.as_str()) {
-            out.push(s.clone());
-        }
-    }
-    out
 }
 
 #[async_trait]
@@ -278,43 +258,7 @@ impl MetadataStore for SqliteRegistry {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_RECORDS);
         qb.push(" WHERE 1=1");
 
-        if !filter.object_id.is_empty() {
-            qb.push(" AND object_id = ").push_bind(&filter.object_id);
-        }
-        if !filter.key.is_empty() {
-            qb.push(" AND storage_key = ").push_bind(&filter.key);
-        }
-        if !filter.namespace.is_empty() {
-            qb.push(" AND (namespace = ")
-                .push_bind(&filter.namespace)
-                .push(" OR namespace LIKE ")
-                .push_bind(format!("{}/%", filter.namespace))
-                .push(")");
-        }
-        if !filter.owner_id.is_empty() {
-            qb.push(" AND owner_id = ").push_bind(&filter.owner_id);
-        }
-        if !filter.mime_type.is_empty() {
-            qb.push(" AND mime_type = ").push_bind(&filter.mime_type);
-        }
-        if !filter.original_filename.is_empty() {
-            qb.push(" AND original_filename = ")
-                .push_bind(&filter.original_filename);
-        }
-        if let Some(status) = filter.status {
-            qb.push(" AND status = ").push_bind(status.as_str());
-        }
-        if !filter.provider.is_empty() {
-            qb.push(" AND provider = ").push_bind(&filter.provider);
-        }
-        if !filter.providers.is_empty() {
-            qb.push(" AND provider IN (");
-            let mut sep = qb.separated(", ");
-            for p in &filter.providers {
-                sep.push_bind(p);
-            }
-            sep.push_unseparated(")");
-        }
+        push_common_filter_clauses(&mut qb, filter);
         if let Some(after) = filter.created_after {
             qb.push(" AND created_at >= ")
                 .push_bind(format_sqlite_ts(after));

@@ -11,15 +11,16 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
-use blobkit_core::driver::Driver;
+use blobkit_core::driver::{BatchDeleteOutcome, Driver};
 use blobkit_core::error::{Error, Kind, Result};
+use blobkit_core::http_util::get_condition_headers;
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
     ObjectReader, PresignOptions, PresignedUrl, PutOptions,
 };
 use blobkit_core::secret::SecretString;
-use blobkit_core::size_reader::read_payload;
+use blobkit_core::size_reader::read_payload_bounded;
 use blobkit_core::types::ExpectedSize;
 use blobkit_core::xml::parse_xml;
 use chrono::{DateTime, Utc};
@@ -28,6 +29,8 @@ use reqwest::Method;
 use sha2::{Digest, Sha256};
 use tokio_util::io::StreamReader;
 use url::Url;
+
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 /// WebDAV driver configuration (`provider/webdav/config.go`).
 #[derive(Debug, Clone)]
@@ -38,6 +41,7 @@ pub struct Config {
     pub password: Option<SecretString>,
     pub bearer_token: Option<SecretString>,
     pub public_base_url: String,
+    pub max_upload_bytes: u64,
     pub request_timeout: Duration,
 }
 
@@ -50,6 +54,7 @@ impl Default for Config {
             password: None,
             bearer_token: None,
             public_base_url: String::new(),
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
             request_timeout: Duration::from_secs(30),
         }
     }
@@ -232,7 +237,12 @@ impl Driver for WebDavDriver {
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
         let _expected = ExpectedSize::from_put_options(opts)?;
-        let data = read_payload(body, opts)
+        let cap = if self.cfg.max_upload_bytes == 0 {
+            DEFAULT_MAX_UPLOAD_BYTES
+        } else {
+            self.cfg.max_upload_bytes
+        };
+        let data = read_payload_bounded(body, opts, cap)
             .await
             .map_err(|e| self.err("put", vkey.as_str(), e))?;
         self.ensure_parent_collections(&vkey).await?;
@@ -244,11 +254,14 @@ impl Driver for WebDavDriver {
         } else {
             "application/octet-stream".into()
         };
+        let data_len = data.len();
+        let sha = hex::encode(Sha256::digest(&data));
+        let md5_fallback = hex::encode(Md5::digest(&data));
         let url = self.item_url(&vkey);
         let resp = self
             .apply_auth(self.http.put(&url))
             .header("content-type", ct.as_str())
-            .body(data.clone())
+            .body(data)
             .send()
             .await
             .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
@@ -262,14 +275,14 @@ impl Driver for WebDavDriver {
             .get("etag")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned)
-            .unwrap_or_else(|| format!("\"{}\"", hex::encode(Md5::digest(&data))));
+            .unwrap_or_else(|| format!("\"{md5_fallback}\""));
         let now = Utc::now();
         let mut stored = obj.clone();
         stored.bucket.clone_from(&self.cfg.endpoint);
-        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        stored.size = i64::try_from(data_len).unwrap_or(i64::MAX);
         stored.content_type = ct;
         stored.etag = etag;
-        stored.checksum_sha256 = hex::encode(Sha256::digest(&data));
+        stored.checksum_sha256 = sha;
         stored.updated_at = Some(now);
         stored.created_at.get_or_insert(now);
         stored.provider.clone_from(&self.cfg.name);
@@ -281,26 +294,8 @@ impl Driver for WebDavDriver {
         let vkey = ValidatedKey::parse(key)?;
         let url = self.item_url(&vkey);
         let mut req = self.apply_auth(self.http.get(&url));
-        if !opts.range.is_empty() {
-            req = req.header("range", opts.range.as_str());
-        }
-        if !opts.if_match.is_empty() {
-            req = req.header("if-match", opts.if_match.as_str());
-        }
-        if !opts.if_none_match.is_empty() {
-            req = req.header("if-none-match", opts.if_none_match.as_str());
-        }
-        if let Some(t) = opts.if_modified_since {
-            req = req.header(
-                "if-modified-since",
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
-        }
-        if let Some(t) = opts.if_unmodified_since {
-            req = req.header(
-                "if-unmodified-since",
-                httpdate::fmt_http_date(std::time::SystemTime::from(t)),
-            );
+        for (k, v) in get_condition_headers(opts) {
+            req = req.header(k, v);
         }
         let resp = req
             .send()
@@ -358,14 +353,24 @@ impl Driver for WebDavDriver {
         }
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err("delete_batch", "", Error::new(Kind::Other, errs.join("; "))))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {

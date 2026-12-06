@@ -418,3 +418,112 @@ async fn multipart_session_and_sweeper_with_raii_lease_and_bucket() {
     // RAII LeaseGuard released automatically on exit!
     assert_eq!(releases.load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn verify_integrity_raii_drop_rollback_and_copy_rollback() {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, ReadBuf};
+
+    // Yields 512 bytes so MIME sniffing & Phase-1 Pending save complete, then hangs inside driver.put.
+    struct HangingBody {
+        sent_header: bool,
+    }
+    impl AsyncRead for HangingBody {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            if !self.sent_header {
+                self.sent_header = true;
+                let n = buf.remaining().min(512);
+                buf.put_slice(&vec![b'x'; n]);
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        }
+    }
+
+    // 1. RAII PendingPutGuard rolls back Pending record & blob when Client::put future is dropped.
+    let drv = Arc::new(MemoryDriver::new(MemConfig {
+        name: "mem".into(),
+        ..MemConfig::default()
+    }));
+    let reg = Arc::new(MemoryRegistry::new());
+    let client = Client::builder()
+        .driver(drv.clone())
+        .registry(reg.clone())
+        .build()
+        .unwrap();
+
+    let put_fut = client.put(
+        Box::pin(HangingBody { sent_header: false }),
+        PutOptions {
+            id: "01934b6e-cancelled-put".into(),
+            key: "cancel/stuck.bin".into(),
+            ..PutOptions::default()
+        },
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(30), put_fut)
+            .await
+            .is_err()
+    );
+    // Allow spawned RAII Drop cleanup task to complete.
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    let rec = reg.get_by_id("01934b6e-cancelled-put").await.unwrap();
+    assert_eq!(rec.status, LifecycleState::Aborted);
+    assert_eq!(drv.head("cancel/stuck.bin").await.unwrap_err().kind, Kind::ObjectNotFound);
+
+    // 2. PutOptions::verify_integrity succeeds on clean storage.
+    let ok_obj = client
+        .put_bytes(
+            b"verified-payload".to_vec(),
+            PutOptions {
+                key: "integrity/ok.txt".into(),
+                verify_integrity: true,
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(ok_obj.size, 16);
+
+    // 3. Client::copy rolls back physical destination blob if registry save fails!
+    let fail_reg = Arc::new(FaultyRegistry::new(false, false));
+    let copy_client = Client::builder()
+        .driver(drv.clone())
+        .registry(fail_reg.clone())
+        .build()
+        .unwrap();
+    let src = copy_client
+        .put_bytes(
+            b"copy-source".to_vec(),
+            PutOptions {
+                key: "copy/src.txt".into(),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    // Flip failing save on so Client::copy fails on registry save
+    fail_reg.fail_on_committed.store(true, Ordering::SeqCst);
+    let copy_err = copy_client
+        .copy(
+            &src.id,
+            PutOptions {
+                key: "copy/dst_rolled_back.txt".into(),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(copy_err.kind, Kind::Other);
+    // Destination physical blob MUST have been rolled back!
+    assert_eq!(
+        drv.head("copy/dst_rolled_back.txt").await.unwrap_err().kind,
+        Kind::ObjectNotFound
+    );
+}

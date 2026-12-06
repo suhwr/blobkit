@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
 
-use crate::driver::Driver;
+use crate::driver::{BatchDeleteOutcome, Driver};
 use crate::error::{Error, Kind, Result};
 use crate::key::ValidatedKey;
 use crate::object::{
@@ -208,16 +208,25 @@ impl Driver for MemoryDriver {
         Ok(())
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
-        let mut validated = Vec::with_capacity(keys.len());
-        for k in keys {
-            validated.push(ValidatedKey::parse(k)?);
-        }
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        let mut deleted = Vec::with_capacity(keys.len());
+        let mut errors = Vec::new();
         let mut st = self.state.write();
-        for k in &validated {
-            st.items.remove(k.as_str());
+        for k in keys {
+            match ValidatedKey::parse(k) {
+                Ok(vk) => {
+                    st.items.remove(vk.as_str());
+                    deleted.push(vk.into_inner());
+                }
+                Err(e) => errors.push(format!("{k}: {e}")),
+            }
         }
-        Ok(validated.into_iter().map(ValidatedKey::into_inner).collect())
+        let error = if errors.is_empty() {
+            None
+        } else {
+            Some(Error::new(Kind::InvalidKey, errors.join("; ")))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -424,13 +433,15 @@ impl Driver for MemoryDriver {
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
         let vkey = self.validate("abort_multipart", key)?;
         if upload_id.is_empty() {
-            return Ok(());
+            return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
         }
         let mut st = self.state.write();
         if st.sessions.get(upload_id).is_some_and(|s| s.key == vkey) {
             st.sessions.remove(upload_id);
+            Ok(())
+        } else {
+            Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound))
         }
-        Ok(())
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {

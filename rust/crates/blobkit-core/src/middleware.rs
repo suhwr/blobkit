@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 
-use crate::driver::{Driver, PermanentDeleter};
+use crate::driver::{BatchDeleteOutcome, Driver, PermanentDeleter};
 use crate::error::{Error, Result};
 use crate::object::{
     Body, Capability, CompletedPart, GetOptions, ListOptions, ListResult, Object, ObjectReader,
@@ -87,10 +87,10 @@ impl Driver for LatencyDriver {
         res
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let start = Instant::now();
         let res = self.inner.delete_batch(keys).await;
-        (self.reporter)(Operation::Delete, "", start.elapsed(), res.as_ref().err());
+        (self.reporter)(Operation::Delete, "", start.elapsed(), res.error.as_ref());
         res
     }
 
@@ -184,7 +184,7 @@ impl PermanentDeleter for LatencyDriver {
         res
     }
 
-    async fn permanent_delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let start = Instant::now();
         let res = match self.inner.permanent_deleter() {
             Some(pd) => pd.permanent_delete_batch(keys).await,
@@ -194,7 +194,7 @@ impl PermanentDeleter for LatencyDriver {
             Operation::PermanentDelete,
             "",
             start.elapsed(),
-            res.as_ref().err(),
+            res.error.as_ref(),
         );
         res
     }

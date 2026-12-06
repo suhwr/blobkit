@@ -8,6 +8,7 @@ use std::time::Instant;
 use chrono::Utc;
 
 use crate::client::Client;
+pub use crate::driver::BatchDeleteOutcome;
 use crate::driver::Driver;
 use crate::error::{Error, Kind, Result, is_not_found};
 use crate::key::ValidatedKey;
@@ -16,13 +17,6 @@ use crate::object::{LifecycleState, Object, PutOptions};
 use crate::observer::Operation;
 use crate::registry::Record;
 use crate::router::RouteContext;
-
-/// Explicit partial-failure outcome for batch deletion operations.
-#[derive(Debug, Clone)]
-pub struct BatchDeleteOutcome {
-    pub deleted: Vec<String>,
-    pub error: Option<Error>,
-}
 
 async fn permanent_delete_driver_key(driver: &Arc<dyn Driver>, key: &str) -> Result<()> {
     if let Some(pd) = driver.permanent_deleter() {
@@ -35,7 +29,7 @@ async fn permanent_delete_driver_key(driver: &Arc<dyn Driver>, key: &str) -> Res
 async fn permanent_delete_driver_batch(
     driver: &Arc<dyn Driver>,
     keys: &[String],
-) -> Result<Vec<String>> {
+) -> BatchDeleteOutcome {
     if let Some(pd) = driver.permanent_deleter() {
         pd.permanent_delete_batch(keys).await
     } else {
@@ -185,22 +179,11 @@ impl Client {
                 }
             };
 
-            let confirmed = match driver.delete_batch(&keys).await {
-                Ok(del) => del,
-                Err(e) => {
-                    // Driver failed or partially failed; check which keys actually disappeared if needed.
-                    errors.push(e.to_string());
-                    let mut verified = Vec::new();
-                    for k in &keys {
-                        if let Err(he) = driver.head(k).await
-                            && is_not_found(&he)
-                        {
-                            verified.push(k.clone());
-                        }
-                    }
-                    verified
-                }
-            };
+            let outcome = driver.delete_batch(&keys).await;
+            if let Some(e) = outcome.error {
+                errors.push(e.to_string());
+            }
+            let confirmed = outcome.deleted;
 
             for k in &confirmed {
                 if let Some(&oid) = id_by_key.get(k.as_str()) {
@@ -303,16 +286,11 @@ impl Client {
                     };
                 }
             };
-            return match permanent_delete_driver_batch(&driver, object_ids).await {
-                Ok(deleted) => BatchDeleteOutcome {
-                    deleted,
-                    error: None,
-                },
-                Err(e) => BatchDeleteOutcome {
-                    deleted: Vec::new(),
-                    error: Some(e),
-                },
-            };
+            let outcome = permanent_delete_driver_batch(&driver, object_ids).await;
+            for k in &outcome.deleted {
+                self.evict_cache(&[k.as_str()]);
+            }
+            return outcome;
         };
 
         let records = match reg.get_by_ids_including_deleted(object_ids).await {
@@ -357,13 +335,11 @@ impl Client {
                 }
             };
             let keys: Vec<String> = recs.iter().map(|r| r.key.clone()).collect();
-            let deleted_keys: HashSet<String> = match permanent_delete_driver_batch(&driver, &keys).await {
-                Ok(d) => d.into_iter().collect(),
-                Err(e) => {
-                    errors.push(format!("provider {provider}: {e}"));
-                    HashSet::new()
-                }
-            };
+            let outcome = permanent_delete_driver_batch(&driver, &keys).await;
+            if let Some(e) = outcome.error {
+                errors.push(format!("provider {provider}: {e}"));
+            }
+            let deleted_keys: HashSet<String> = outcome.deleted.into_iter().collect();
             for rec in recs {
                 if deleted_keys.contains(&rec.key) {
                     self.evict_cache(&[&rec.object_id, &rec.key]);
@@ -427,7 +403,14 @@ impl Client {
             },
         })?;
         driver.copy(&src.key, dst_key.as_str()).await?;
-        let mut head = driver.head(dst_key.as_str()).await?;
+        let mut head = match driver.head(dst_key.as_str()).await {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = driver.delete(dst_key.as_str()).await;
+                self.evict_cache(&[&new_id, dst_key.as_str()]);
+                return Err(e);
+            }
+        };
         head.id = new_id;
         head.namespace = dst_opts.namespace;
         head.owner_id = dst_opts.owner_id;
@@ -455,8 +438,14 @@ impl Client {
                 updated_at: now,
                 ..Record::default()
             };
-            reg.save(&rec).await?;
+            if let Err(e) = reg.save(&rec).await {
+                // Rollback destination physical blob on registry save failure.
+                let _ = driver.delete(dst_key.as_str()).await;
+                self.evict_cache(&[&head.id, &head.key]);
+                return Err(e);
+            }
         }
+        self.evict_cache(&[&head.id, &head.key]);
         Ok(head)
     }
 

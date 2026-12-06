@@ -258,6 +258,14 @@ async fn handle_list(
 async fn gcs_passes_contract_and_preserves_logical_id_and_metadata() {
     let (base, state) = start_gcs_mock().await;
 
+    // Generate ephemeral RSA-2048 PEM at test runtime to exercise real GCS V4 Signed URLs.
+    let rsa_pem_out = std::process::Command::new("openssl")
+        .args(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048"])
+        .output()
+        .expect("openssl genpkey");
+    assert!(rsa_pem_out.status.success());
+    let rsa_pem = String::from_utf8(rsa_pem_out.stdout).unwrap();
+
     let rep = run_driver_contract(
         || {
             state.write().objects.clear();
@@ -265,19 +273,19 @@ async fn gcs_passes_contract_and_preserves_logical_id_and_metadata() {
                 name: "gcs-test".into(),
                 bucket: "gcs-bucket".into(),
                 bearer_token: Some(SecretString::from("gcs-tok")),
+                service_account_email: "blobkit@test-proj.iam.gserviceaccount.com".into(),
+                private_key_pem: Some(SecretString::from(rsa_pem.as_str())),
                 storage_api_base_url: format!("{base}/storage/v1"),
                 upload_api_base_url: format!("{base}/upload/storage/v1"),
                 ..Config::default()
             })
             .unwrap()
         },
-        ContractOptions {
-            skip_presign: true,
-            ..ContractOptions::default()
-        },
+        ContractOptions::default(),
     )
     .await;
-    assert_eq!(rep.ran.len(), 13, "{rep:?}");
+    assert_eq!(rep.ran.len(), 14, "{rep:?}");
+    assert!(rep.skipped.is_empty());
 
     // Verify logical ID + custom metadata preservation (Go commit d575ffe)
     let drv = GcsDriver::new(Config {

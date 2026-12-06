@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use crate::driver::Driver;
+use crate::driver::{BatchDeleteOutcome, Driver};
 use crate::error::{Error, Result, is_not_found};
 use crate::key::ValidatedKey;
 use crate::object::{
@@ -123,14 +123,35 @@ impl Bucket {
         self.driver.delete(vkey.as_str()).await
     }
 
-    pub async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    pub async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         if keys.is_empty() {
-            return Ok(Vec::new());
+            return BatchDeleteOutcome::ok(Vec::new());
         }
+        let mut valid = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let _ = self.validate("delete_batch", k)?;
+            match self.validate("delete_batch", k) {
+                Ok(vk) => valid.push(vk.into_inner()),
+                Err(e) => errs.push(e.to_string()),
+            }
         }
-        self.driver.delete_batch(keys).await
+        let mut outcome = if valid.is_empty() {
+            BatchDeleteOutcome::ok(Vec::new())
+        } else {
+            self.driver.delete_batch(&valid).await
+        };
+        if !errs.is_empty() {
+            let mut combined = errs.join("; ");
+            if let Some(e) = outcome.error {
+                combined.push_str("; ");
+                combined.push_str(&e.to_string());
+            }
+            outcome.error = Some(crate::error::Error::new(
+                crate::error::Kind::InvalidKey,
+                combined,
+            ));
+        }
+        outcome
     }
 
     pub async fn copy(&self, src: &str, dst: &str) -> Result<()> {

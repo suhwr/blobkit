@@ -1,21 +1,105 @@
-//! Two-phase `Client::put` orchestration with single-pass inspection and automatic rollback.
+//! Two-phase `Client::put` orchestration with single-pass inspection, `VerifyIntegrity`,
+//! and RAII `Drop` rollback on both errors and mid-flight future cancellation.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use chrono::Utc;
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
 
+use crate::cache::EpochFencedCache;
 use crate::client::Client;
-use crate::error::{Error, Result};
+use crate::driver::Driver;
+use crate::error::{Error, Kind, Result};
 use crate::key::ValidatedKey;
 use crate::keygen::{KeyInput, new_object_id};
 use crate::mime::sniff_body;
-use crate::object::{Body, LifecycleState, Object, PutOptions, body};
+use crate::object::{Body, GetOptions, LifecycleState, Object, PutOptions, body};
 use crate::observer::Operation;
 use crate::pipeline::{InspectOptions, InspectingBody};
 use crate::policy::{ValidationInput, sanitize_filename};
-use crate::registry::Record;
+use crate::registry::{MetadataStore, Record};
 use crate::router::RouteContext;
 use crate::types::ExpectedSize;
+
+/// RAII rollback guard for 2-phase `Client::put`.
+///
+/// If the upload future is dropped/cancelled mid-flight before [`PendingPutGuard::disarm`] is
+/// called after Phase 2 commit, `Drop` spawns an asynchronous cleanup task that deletes any
+/// leaked physical blob, marks the `Pending` registry row `Aborted`, and evicts cache entries.
+struct PendingPutGuard {
+    armed: bool,
+    driver: Arc<dyn Driver>,
+    registry: Option<Arc<dyn MetadataStore>>,
+    cache: Option<Arc<EpochFencedCache>>,
+    object_id: String,
+    key: String,
+}
+
+impl PendingPutGuard {
+    fn arm(
+        driver: Arc<dyn Driver>,
+        registry: Option<Arc<dyn MetadataStore>>,
+        cache: Option<Arc<EpochFencedCache>>,
+        object_id: String,
+        key: String,
+    ) -> Self {
+        Self {
+            armed: true,
+            driver,
+            registry,
+            cache,
+            object_id,
+            key,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    async fn rollback_now(&mut self) {
+        self.armed = false;
+        let _ = self.driver.delete(&self.key).await;
+        if let Some(reg) = &self.registry {
+            let _ = reg
+                .update_status(&self.object_id, LifecycleState::Aborted)
+                .await;
+        }
+        if let Some(cache) = &self.cache {
+            cache.evict(&[&self.object_id, &self.key]);
+        }
+    }
+}
+
+impl Drop for PendingPutGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let driver = Arc::clone(&self.driver);
+        let registry = self.registry.clone();
+        let cache = self.cache.clone();
+        let object_id = std::mem::take(&mut self.object_id);
+        let key = std::mem::take(&mut self.key);
+        if let Some(c) = &cache {
+            c.evict(&[&object_id, &key]);
+        }
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = driver.delete(&key).await;
+                if let Some(reg) = registry {
+                    let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                }
+                if let Some(c) = cache {
+                    c.evict(&[&object_id, &key]);
+                }
+            });
+        }
+    }
+}
 
 impl Client {
     /// Convenience method to upload an in-memory byte slice with exact-size enforcement.
@@ -27,14 +111,13 @@ impl Client {
     }
 
     /// Streams an upload through MIME sniffing, security policy validation, single-pass
-    /// exact-size + checksum inspection, physical driver persistence, and 2-phase registry commit.
+    /// exact-size + checksum inspection, optional end-to-end `verify_integrity` cryptographic
+    /// verification, physical driver persistence, and 2-phase registry commit.
     ///
     /// Rollback guarantee:
-    /// - If `driver.put` fails (e.g. `SizeMismatch`, `ChecksumMismatch`, `UploadTooLarge`, or I/O
-    ///   error), any leaked physical blob is deleted and the pending registry record is marked
-    ///   [`LifecycleState::Aborted`].
-    /// - If the final registry commit fails after `driver.put` succeeded, the physical blob is
-    ///   immediately deleted and the registry record is transitioned to [`LifecycleState::Aborted`].
+    /// - Protected by [`PendingPutGuard`]: errors, integrity mismatches, commit failures, OR
+    ///   mid-flight future drops/cancellations roll back the physical blob and mark the `Pending`
+    ///   registry record [`LifecycleState::Aborted`].
     pub async fn put(&self, raw_body: Body, mut opts: PutOptions) -> Result<Object> {
         let started = Instant::now();
         self.observer.on_operation_start(Operation::Put, &opts.key);
@@ -53,6 +136,62 @@ impl Client {
             }
         }
         res
+    }
+
+    async fn verify_stored_integrity(
+        driver: &Arc<dyn Driver>,
+        key: &str,
+        stored: &Object,
+        expected_sha256: &str,
+        expected_bytes: u64,
+    ) -> Result<()> {
+        let expected_i64 = i64::try_from(expected_bytes).unwrap_or(i64::MAX);
+        if stored.size != expected_i64 {
+            return Err(Error::new(
+                Kind::ChecksumMismatch,
+                format!(
+                    "verify_integrity size mismatch: uploaded {expected_bytes}, stored {}",
+                    stored.size
+                ),
+            ));
+        }
+        if !stored.checksum_sha256.is_empty() {
+            let a = stored.checksum_sha256.to_ascii_lowercase();
+            let b = expected_sha256.to_ascii_lowercase();
+            if a.as_bytes().ct_eq(b.as_bytes()).unwrap_u8() != 1 {
+                return Err(Error::new(
+                    Kind::ChecksumMismatch,
+                    "verify_integrity SHA-256 mismatch against driver digest",
+                ));
+            }
+            return Ok(());
+        }
+        // Driver did not return a SHA-256 checksum: stream-read back in bounded 32 KiB chunks.
+        let mut reader = driver.get(key, &GetOptions::default()).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            let n = reader.body.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if let Some(slice) = buf.get(..n) {
+                hasher.update(slice);
+            }
+        }
+        let actual = hex::encode(hasher.finalize());
+        if actual
+            .as_bytes()
+            .ct_eq(expected_sha256.to_ascii_lowercase().as_bytes())
+            .unwrap_u8()
+            != 1
+        {
+            return Err(Error::new(
+                Kind::ChecksumMismatch,
+                "verify_integrity read-back SHA-256 mismatch",
+            ));
+        }
+        Ok(())
     }
 
     async fn put_inner(&self, raw_body: Body, opts: &mut PutOptions) -> Result<Object> {
@@ -146,6 +285,15 @@ impl Client {
             reg.save(&pending).await?;
         }
 
+        // Arm RAII rollback guard immediately so future cancellation/drop always cleans up.
+        let mut rollback_guard = PendingPutGuard::arm(
+            Arc::clone(&driver),
+            self.registry.clone(),
+            self.cache.clone(),
+            object_id.clone(),
+            vkey.as_str().to_owned(),
+        );
+
         // 8. Wrap stream in single-pass InspectingBody (exact size + max size + SHA-256 + checksum)
         let expected_sha = if !opts.client_checksum.trim().is_empty() {
             Some(opts.client_checksum.trim().to_owned())
@@ -181,9 +329,7 @@ impl Client {
         };
 
         // 9. Stream to physical storage driver
-        let put_result = driver
-            .put(&driver_obj, Box::pin(inspecting), opts)
-            .await;
+        let put_result = driver.put(&driver_obj, Box::pin(inspecting), opts).await;
 
         let mut stored = match put_result {
             Ok(obj) => {
@@ -192,18 +338,27 @@ impl Client {
             }
             Err(err) => {
                 self.router.report_failure(&provider_name, &err);
-                // Rollback: remove any leaked physical artifact and mark Pending record Aborted.
-                let _ = driver.delete(vkey.as_str()).await;
-                if let Some(reg) = &self.registry {
-                    let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
-                }
-                self.evict_cache(&[&object_id, vkey.as_str()]);
+                rollback_guard.rollback_now().await;
                 return Err(err);
             }
         };
 
-        // Merge verified single-pass inspection summary into stored object
+        // Merge verified single-pass inspection summary & enforce `verify_integrity` before commit.
         let summary = inspect_handle.snapshot();
+        if opts.verify_integrity
+            && summary.finished
+            && let Err(v_err) = Self::verify_stored_integrity(
+                &driver,
+                vkey.as_str(),
+                &stored,
+                &summary.sha256_hex,
+                summary.bytes_read,
+            )
+            .await
+        {
+            rollback_guard.rollback_now().await;
+            return Err(v_err);
+        }
         if summary.finished {
             if stored.checksum_sha256.is_empty() {
                 stored.checksum_sha256 = summary.sha256_hex;
@@ -249,10 +404,7 @@ impl Client {
             };
 
             if let Err(commit_err) = reg.save(&committed_rec).await {
-                // Critical rollback: prevent orphaned physical blob!
-                let _ = driver.delete(vkey.as_str()).await;
-                let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
-                self.evict_cache(&[&object_id, vkey.as_str()]);
+                rollback_guard.rollback_now().await;
                 return Err(Error::wrap(
                     "commit_record",
                     vkey.as_str(),
@@ -262,6 +414,8 @@ impl Client {
             }
         }
 
+        // Disarm RAII rollback guard only after durable Phase 2 commit succeeds!
+        rollback_guard.disarm();
         self.evict_cache(&[&stored.id, &stored.key]);
         Ok(stored)
     }

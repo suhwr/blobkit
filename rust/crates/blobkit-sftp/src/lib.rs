@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
-use blobkit_core::driver::Driver;
+use blobkit_core::driver::{BatchDeleteOutcome, Driver};
 use blobkit_core::error::{Error, Kind, Result};
 use blobkit_core::key::ValidatedKey;
 use blobkit_core::object::{
@@ -25,7 +25,7 @@ use blobkit_core::object::{
 };
 use blobkit_core::preconditions::check_preconditions;
 use blobkit_core::secret::SecretString;
-use blobkit_core::size_reader::read_payload;
+use blobkit_core::size_reader::read_payload_bounded;
 use blobkit_core::types::{ByteRange, ExpectedSize, PartNumber};
 use chrono::{DateTime, Utc};
 use md5::Md5;
@@ -42,6 +42,8 @@ pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_DIR_MODE: u32 = 0o755;
 /// Default remote file mode.
 pub const DEFAULT_FILE_MODE: u32 = 0o644;
+/// Default maximum single-operation RAM cap (64 MiB).
+pub const DEFAULT_MAX_UPLOAD_BYTES: u64 = 64 * 1024 * 1024;
 
 const MULTIPART_ROOT: &str = ".blobkit_multipart";
 
@@ -65,6 +67,7 @@ pub struct Config {
     pub timeout: Duration,
     pub dir_mode: u32,
     pub file_mode: u32,
+    pub max_upload_bytes: u64,
 }
 
 impl Default for Config {
@@ -85,6 +88,7 @@ impl Default for Config {
             timeout: DEFAULT_TIMEOUT,
             dir_mode: DEFAULT_DIR_MODE,
             file_mode: DEFAULT_FILE_MODE,
+            max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
         }
     }
 }
@@ -772,7 +776,12 @@ impl Driver for SftpDriver {
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
         let vkey = ValidatedKey::parse(&obj.key)?;
         let _expected = ExpectedSize::from_put_options(opts)?;
-        let data = read_payload(body, opts)
+        let cap = if self.cfg.max_upload_bytes == 0 {
+            DEFAULT_MAX_UPLOAD_BYTES
+        } else {
+            self.cfg.max_upload_bytes
+        };
+        let data = read_payload_bounded(body, opts, cap)
             .await
             .map_err(|e| self.err("put", vkey.as_str(), e))?;
         let ct = if !opts.content_type.is_empty() {
@@ -845,14 +854,24 @@ impl Driver for SftpDriver {
         Ok(())
     }
 
-    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
         for k in keys {
-            let vk = ValidatedKey::parse(k)?;
-            self.delete(vk.as_str()).await?;
-            deleted.push(vk.into_inner());
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
         }
-        Ok(deleted)
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err("delete_batch", "", Error::new(Kind::Other, errs.join("; "))))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
@@ -1010,13 +1029,19 @@ impl Driver for SftpDriver {
             .stat(&dir)
             .await
             .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SessionNotFound))?;
-        let data = read_payload(
+        let cap = if self.cfg.max_upload_bytes == 0 {
+            DEFAULT_MAX_UPLOAD_BYTES
+        } else {
+            self.cfg.max_upload_bytes
+        };
+        let data = read_payload_bounded(
             body,
             &PutOptions {
                 size,
                 explicit_size: size >= 0,
                 ..PutOptions::default()
             },
+            cap,
         )
         .await
         .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
@@ -1091,8 +1116,15 @@ impl Driver for SftpDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        let _ = ValidatedKey::parse(key)?;
+        let vkey = ValidatedKey::parse(key)?;
+        if upload_id.is_empty() {
+            return Err(self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound));
+        }
         let dir = Self::multipart_dir(upload_id)?;
+        self.transport
+            .stat(&dir)
+            .await
+            .map_err(|_| self.err("abort_multipart", vkey.as_str(), Kind::SessionNotFound))?;
         self.transport.remove_dir_all(&dir).await
     }
 
