@@ -1,4 +1,22 @@
-//! Storage routing trait and routing context (`router.go`).
+//! Storage routing trait, routing context, and all resilience/topology routers (`router/`).
+
+pub mod capability;
+pub mod circuit;
+pub mod failover;
+pub mod fleet;
+pub mod namespace;
+pub mod tiered;
+pub mod weighted;
+
+pub use capability::CapabilityRouter;
+pub use circuit::{CircuitBreakerConfig, CircuitBreakerRouter, CircuitState};
+pub use failover::{FailoverConfig, FailoverRouter};
+pub use fleet::{
+    FleetCircuitSpec, FleetFailoverSpec, FleetRoutingConfig, RoutingStrategy, build_fleet_router,
+};
+pub use namespace::NamespaceRouter;
+pub use tiered::{Tier, TierTarget, TieredRouter};
+pub use weighted::{WeightedRouter, WeightedTarget};
 
 use std::sync::Arc;
 

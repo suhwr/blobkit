@@ -70,7 +70,12 @@ pub use policy::{
 pub use registry::{
     Filter, MemoryRegistry, MetadataStore, Record, SessionState, UploadSession,
 };
-pub use router::{FixedRouter, RouteContext, Router};
+pub use router::{
+    CapabilityRouter, CircuitBreakerConfig, CircuitBreakerRouter, CircuitState, FailoverConfig,
+    FailoverRouter, FixedRouter, FleetCircuitSpec, FleetFailoverSpec, FleetRoutingConfig,
+    NamespaceRouter, RouteContext, Router, RoutingStrategy, Tier, TierTarget, TieredRouter,
+    WeightedRouter, WeightedTarget, build_fleet_router,
+};
 pub use secret::SecretString;
 pub use seeker::RangeSeeker;
 pub use singleflight::Singleflight;
