@@ -1,0 +1,835 @@
+//! Pure-Rust Google Cloud Storage driver (`provider/gcs`).
+//!
+//! Features & safety upgrades:
+//! - Preserves logical `id` (`blobkit_id`) and custom `metadata` on both `put` and
+//!   `complete_multipart` (matching Go commit `d575ffe`).
+//! - Pure-Rust GCS V4 Signed URLs (`PresignGet` / `PresignPut`) using `ring` RSA-SHA256.
+//! - Credentials wrapped in [`SecretString`], zero `unsafe`, zero panics.
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use blobkit_core::driver::{Driver, PermanentDeleter};
+use blobkit_core::error::{Error, Kind, Result};
+use blobkit_core::key::ValidatedKey;
+use blobkit_core::object::{
+    Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
+    ObjectReader, PresignOptions, PresignedUrl, PutOptions,
+};
+use blobkit_core::preconditions::check_preconditions;
+use blobkit_core::secret::SecretString;
+use blobkit_core::size_reader::{SizeReader, read_payload};
+use blobkit_core::types::{ExpectedSize, PartNumber};
+use blobkit_core::url::DEFAULT_PRESIGN_EXPIRY;
+use blobkit_gdrive::auth::{
+    ServiceAccountTokenProvider, StaticTokenProvider, TokenProvider,
+};
+use chrono::{DateTime, Utc};
+use md5::Md5;
+use parking_lot::RwLock;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use ring::rand::SystemRandom;
+use ring::signature::{RSA_PKCS1_SHA256, RsaKeyPair};
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncReadExt;
+use tokio_util::io::StreamReader;
+
+pub const DEFAULT_STORAGE_API_BASE_URL: &str = "https://storage.googleapis.com/storage/v1";
+pub const DEFAULT_UPLOAD_API_BASE_URL: &str = "https://storage.googleapis.com/upload/storage/v1";
+pub const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.full_control";
+
+const GCS_ENCODE: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// GCS driver configuration (`provider/gcs/config.go`).
+pub struct Config {
+    pub name: String,
+    pub bucket: String,
+    pub bearer_token: Option<SecretString>,
+    pub service_account_json: Option<SecretString>,
+    pub token_provider: Option<Arc<dyn TokenProvider>>,
+    /// Service account email + RSA private key PEM for V4 Signed URLs (optional).
+    pub service_account_email: String,
+    pub private_key_pem: Option<SecretString>,
+    pub public_base_url: String,
+    pub storage_api_base_url: String,
+    pub upload_api_base_url: String,
+    pub request_timeout: Duration,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            name: "gcs".into(),
+            bucket: String::new(),
+            bearer_token: None,
+            service_account_json: None,
+            token_provider: None,
+            service_account_email: String::new(),
+            private_key_pem: None,
+            public_base_url: String::new(),
+            storage_api_base_url: DEFAULT_STORAGE_API_BASE_URL.into(),
+            upload_api_base_url: DEFAULT_UPLOAD_API_BASE_URL.into(),
+            request_timeout: Duration::from_secs(60),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GcsObject {
+    name: String,
+    #[serde(default)]
+    bucket: String,
+    #[serde(default)]
+    content_type: String,
+    #[serde(default)]
+    size: String,
+    #[serde(default)]
+    etag: String,
+    #[serde(default)]
+    md5_hash: String,
+    #[serde(default)]
+    time_created: Option<DateTime<Utc>>,
+    #[serde(default)]
+    updated: Option<DateTime<Utc>>,
+    #[serde(default)]
+    metadata: BTreeMap<String, String>,
+    #[serde(default)]
+    generation: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GcsListResponse {
+    #[serde(default)]
+    items: Vec<GcsObject>,
+    #[serde(default)]
+    prefixes: Vec<String>,
+    #[serde(default)]
+    next_page_token: String,
+}
+
+struct MultipartSession {
+    key: ValidatedKey,
+    obj: Object,
+    parts: BTreeMap<PartNumber, (Vec<u8>, String)>,
+}
+
+/// Google Cloud Storage [`Driver`] + [`PermanentDeleter`].
+pub struct GcsDriver {
+    cfg: Config,
+    http: reqwest::Client,
+    auth: Arc<dyn TokenProvider>,
+    v4_signer: Option<Arc<RsaKeyPair>>,
+    sessions: RwLock<HashMap<String, MultipartSession>>,
+}
+
+impl std::fmt::Debug for GcsDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GcsDriver")
+            .field("name", &self.cfg.name)
+            .field("bucket", &self.cfg.bucket)
+            .field("v4_signing", &self.v4_signer.is_some())
+            .finish()
+    }
+}
+
+impl GcsDriver {
+    pub fn new(mut cfg: Config) -> Result<Self> {
+        if cfg.name.trim().is_empty() {
+            cfg.name = "gcs".into();
+        }
+        cfg.bucket = cfg.bucket.trim().to_owned();
+        if cfg.bucket.is_empty() {
+            return Err(Kind::BucketNotFound.into());
+        }
+        cfg.storage_api_base_url = cfg.storage_api_base_url.trim_end_matches('/').to_owned();
+        cfg.upload_api_base_url = cfg.upload_api_base_url.trim_end_matches('/').to_owned();
+        cfg.public_base_url = cfg.public_base_url.trim_end_matches('/').to_owned();
+
+        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        if cfg.storage_api_base_url.contains("127.0.0.1")
+            || cfg.storage_api_base_url.contains("localhost")
+            || cfg.storage_api_base_url.contains("[::1]")
+        {
+            http_builder = http_builder.no_proxy();
+        }
+        let http = http_builder
+            .build()
+            .map_err(|e| Error::new(Kind::Other, format!("gcs http client: {e}")))?;
+
+        let auth: Arc<dyn TokenProvider> = if let Some(tp) = cfg.token_provider.take() {
+            tp
+        } else if let Some(sa) = cfg.service_account_json.as_ref() {
+            Arc::new(ServiceAccountTokenProvider::from_json(
+                sa.expose_secret().as_bytes(),
+                GCS_SCOPE,
+                http.clone(),
+            )?)
+        } else if let Some(tok) = cfg.bearer_token.clone() {
+            Arc::new(StaticTokenProvider(tok))
+        } else {
+            return Err(Error::new(
+                Kind::InvalidCredentials,
+                "blobkit/gcs: bearer_token, service_account_json, or token_provider required",
+            ));
+        };
+
+        let v4_signer = if let Some(pem_sec) = cfg.private_key_pem.as_ref() {
+            if cfg.service_account_email.trim().is_empty() {
+                return Err(Error::new(
+                    Kind::InvalidCredentials,
+                    "blobkit/gcs: service_account_email is required with private_key_pem",
+                ));
+            }
+            let block = pem::parse(pem_sec.expose_secret().as_bytes())
+                .map_err(|e| Error::new(Kind::InvalidCredentials, format!("gcs PEM error: {e}")))?;
+            let kp = RsaKeyPair::from_pkcs8(block.contents())
+                .or_else(|_| RsaKeyPair::from_der(block.contents()))
+                .map_err(|e| Error::new(Kind::InvalidCredentials, format!("gcs RSA error: {e}")))?;
+            Some(Arc::new(kp))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            cfg,
+            http,
+            auth,
+            v4_signer,
+            sessions: RwLock::new(HashMap::new()),
+        })
+    }
+
+    fn err(&self, op: &str, key: &str, e: impl Into<Error>) -> Error {
+        Error::wrap(op, key, &self.cfg.name, e)
+    }
+
+    async fn bearer_header(&self) -> Result<String> {
+        let tok = self.auth.access_token().await?;
+        Ok(format!("Bearer {}", tok.expose_secret()))
+    }
+
+    fn map_status(status: reqwest::StatusCode, body: &str) -> Error {
+        let kind = match status.as_u16() {
+            404 => Kind::ObjectNotFound,
+            401 => Kind::InvalidCredentials,
+            403 => Kind::PermissionDenied,
+            304 | 412 | 416 => Kind::PreconditionFailed,
+            429 => Kind::RateLimited,
+            500..=599 => Kind::ProviderUnavailable,
+            _ => Kind::Other,
+        };
+        Error::new(kind, format!("gcs status {}: {body}", status.as_u16()))
+    }
+
+    fn encode_key(key: &str) -> String {
+        utf8_percent_encode(key, GCS_ENCODE).to_string()
+    }
+
+    fn to_object(&self, g: GcsObject) -> Object {
+        let size = g.size.parse::<i64>().unwrap_or(0);
+        let id = g.metadata.get("blobkit_id").cloned().unwrap_or_default();
+        let etag = if !g.etag.is_empty() {
+            if g.etag.starts_with('"') {
+                g.etag
+            } else {
+                format!("\"{}\"", g.etag)
+            }
+        } else if !g.md5_hash.is_empty() {
+            format!("\"{}\"", g.md5_hash)
+        } else {
+            String::new()
+        };
+        let mut user_meta = g.metadata;
+        user_meta.remove("blobkit_id");
+        Object {
+            id,
+            key: g.name,
+            bucket: if g.bucket.is_empty() {
+                self.cfg.bucket.clone()
+            } else {
+                g.bucket
+            },
+            size,
+            content_type: if g.content_type.is_empty() {
+                "application/octet-stream".into()
+            } else {
+                g.content_type
+            },
+            etag,
+            metadata: user_meta,
+            created_at: g.time_created.or(g.updated),
+            updated_at: g.updated.or(g.time_created),
+            provider: self.cfg.name.clone(),
+            status: LifecycleState::Committed,
+            ..Object::default()
+        }
+    }
+
+    async fn upload_bytes(
+        &self,
+        vkey: &ValidatedKey,
+        obj: &Object,
+        data: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<Object> {
+        let ct = if !opts.content_type.is_empty() {
+            opts.content_type.clone()
+        } else if !obj.content_type.is_empty() {
+            obj.content_type.clone()
+        } else {
+            "application/octet-stream".into()
+        };
+        let mut metadata = if opts.metadata.is_empty() {
+            obj.metadata.clone()
+        } else {
+            opts.metadata.clone()
+        };
+        if !obj.id.is_empty() {
+            metadata.insert("blobkit_id".into(), obj.id.clone());
+        }
+
+        let boundary = format!("blobkit_gcs_{}", uuid::Uuid::new_v4().simple());
+        let meta_json = serde_json::json!({
+            "name": vkey.as_str(),
+            "contentType": ct,
+            "metadata": metadata,
+        })
+        .to_string();
+
+        let mut payload = Vec::with_capacity(meta_json.len().saturating_add(data.len()).saturating_add(256));
+        payload.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
+        payload.extend_from_slice(meta_json.as_bytes());
+        payload.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {ct}\r\n\r\n").as_bytes());
+        payload.extend_from_slice(&data);
+        payload.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let url = format!(
+            "{}/b/{}/o?uploadType=multipart",
+            self.cfg.upload_api_base_url, self.cfg.bucket
+        );
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .header("authorization", auth)
+            .header("content-type", format!("multipart/related; boundary={boundary}"))
+            .body(payload)
+            .send()
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.err("put", vkey.as_str(), Self::map_status(st, &text)));
+        }
+        let gobj: GcsObject = resp
+            .json()
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::Other, e.to_string())))?;
+        let mut stored = self.to_object(gobj);
+        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        stored.checksum_sha256 = hex::encode(Sha256::digest(&data));
+        if stored.id.is_empty() {
+            stored.id.clone_from(&obj.id);
+        }
+        Ok(stored)
+    }
+
+    fn sign_v4_url(&self, method: &str, key: &ValidatedKey, expiry: Duration) -> Result<PresignedUrl> {
+        let signer = self
+            .v4_signer
+            .as_ref()
+            .ok_or_else(|| Error::from(Kind::UnsupportedOperation))?;
+        let now = Utc::now();
+        let date_stamp = now.format("%Y%m%d").to_string();
+        let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
+        let scope = format!("{date_stamp}/auto/storage/goog4_request");
+        let expires_secs = expiry.as_secs().clamp(1, 7 * 24 * 3600);
+        let credential = format!("{}/{scope}", self.cfg.service_account_email);
+
+        let host = "storage.googleapis.com";
+        let canonical_uri = format!("/{}/{}", self.cfg.bucket, key.escape_url_path());
+        let mut params = [
+            ("X-Goog-Algorithm", "GOOG4-RSA-SHA256".to_owned()),
+            ("X-Goog-Credential", credential),
+            ("X-Goog-Date", amz_date.clone()),
+            ("X-Goog-Expires", expires_secs.to_string()),
+            ("X-Goog-SignedHeaders", "host".to_owned()),
+        ];
+        params.sort_by(|a, b| a.0.cmp(b.0));
+        let canonical_query = params
+            .iter()
+            .map(|(k, v)| {
+                format!(
+                    "{}={}",
+                    utf8_percent_encode(k, GCS_ENCODE),
+                    utf8_percent_encode(v, GCS_ENCODE)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+
+        let canonical_request = format!(
+            "{method}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+        );
+        let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
+        let string_to_sign = format!("GOOG4-RSA-SHA256\n{amz_date}\n{scope}\n{req_hash}");
+
+        let rng = SystemRandom::new();
+        let mut sig = vec![0u8; signer.public().modulus_len()];
+        signer
+            .sign(&RSA_PKCS1_SHA256, &rng, string_to_sign.as_bytes(), &mut sig)
+            .map_err(|_| Error::new(Kind::InvalidCredentials, "gcs v4 url signing failed"))?;
+        let sig_hex = hex::encode(sig);
+        let url = format!("https://{host}{canonical_uri}?{canonical_query}&X-Goog-Signature={sig_hex}");
+        let expires_at = now
+            + chrono::Duration::from_std(expiry).unwrap_or_else(|_| chrono::Duration::minutes(15));
+        Ok(PresignedUrl {
+            url,
+            method: method.to_owned(),
+            expires_at,
+        })
+    }
+}
+
+#[async_trait]
+impl Driver for GcsDriver {
+    fn name(&self) -> &str {
+        &self.cfg.name
+    }
+
+    fn capabilities(&self) -> Capability {
+        let mut caps = Capability::DIRECT_PUT
+            | Capability::MULTIPART_PUT
+            | Capability::MULTIPART_SESSION
+            | Capability::BYTE_RANGE_GET
+            | Capability::COPY
+            | Capability::BATCH_DELETE;
+        if self.v4_signer.is_some() {
+            caps = caps | Capability::PRESIGN_GET | Capability::PRESIGN_PUT;
+        }
+        caps
+    }
+
+    async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        let _expected = ExpectedSize::from_put_options(opts)?;
+        let data = read_payload(body, opts)
+            .await
+            .map_err(|e| self.err("put", vkey.as_str(), e))?;
+        self.upload_bytes(&vkey, obj, data, opts).await
+    }
+
+    async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
+        let vkey = ValidatedKey::parse(key)?;
+        let mut obj = self.head(vkey.as_str()).await?;
+        check_preconditions(&obj.etag, obj.updated_at, opts)
+            .map_err(|k| self.err("get", vkey.as_str(), k))?;
+
+        let url = format!(
+            "{}/b/{}/o/{}?alt=media",
+            self.cfg.storage_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vkey.as_str())
+        );
+        let auth = self.bearer_header().await?;
+        let mut req = self.http.get(&url).header("authorization", auth);
+        if !opts.range.is_empty() {
+            req = req.header("range", opts.range.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|e| self.err("get", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.err("get", vkey.as_str(), Self::map_status(st, &text)));
+        }
+        if let Some(len) = resp.content_length() {
+            obj.size = i64::try_from(len).unwrap_or(obj.size);
+        }
+        let stream = futures::stream::try_unfold(resp, |mut r| async move {
+            match r.chunk().await {
+                Ok(Some(chunk)) => Ok(Some((chunk, r))),
+                Ok(None) => Ok(None),
+                Err(e) => Err(std::io::Error::other(e.to_string())),
+            }
+        });
+        Ok(ObjectReader {
+            object: obj,
+            body: Box::pin(StreamReader::new(Box::pin(stream))),
+        })
+    }
+
+    async fn head(&self, key: &str) -> Result<Object> {
+        let vkey = ValidatedKey::parse(key)?;
+        let url = format!(
+            "{}/b/{}/o/{}",
+            self.cfg.storage_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vkey.as_str())
+        );
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .get(&url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|e| self.err("head", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.err("head", vkey.as_str(), Self::map_status(st, &text)));
+        }
+        let gobj: GcsObject = resp
+            .json()
+            .await
+            .map_err(|e| self.err("head", vkey.as_str(), Error::new(Kind::Other, e.to_string())))?;
+        Ok(self.to_object(gobj))
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        let vkey = ValidatedKey::parse(key)?;
+        let url = format!(
+            "{}/b/{}/o/{}",
+            self.cfg.storage_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vkey.as_str())
+        );
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .delete(&url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|e| self.err("delete", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if resp.status().is_success() || resp.status().as_u16() == 404 {
+            Ok(())
+        } else {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            Err(self.err("delete", vkey.as_str(), Self::map_status(st, &text)))
+        }
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+        let mut deleted = Vec::with_capacity(keys.len());
+        for k in keys {
+            let vk = ValidatedKey::parse(k)?;
+            self.delete(vk.as_str()).await?;
+            deleted.push(vk.into_inner());
+        }
+        Ok(deleted)
+    }
+
+    async fn copy(&self, src: &str, dst: &str) -> Result<()> {
+        let vsrc = ValidatedKey::parse(src)?;
+        let vdst = ValidatedKey::parse(dst)?;
+        let url = format!(
+            "{}/b/{}/o/{}/copyTo/b/{}/o/{}",
+            self.cfg.storage_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vsrc.as_str()),
+            self.cfg.bucket,
+            Self::encode_key(vdst.as_str()),
+        );
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .post(&url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|e| self.err("copy", vdst.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.err("copy", vdst.as_str(), Self::map_status(st, &text)));
+        }
+        Ok(())
+    }
+
+    async fn list(&self, opts: &ListOptions) -> Result<ListResult> {
+        let mut url = format!("{}/b/{}/o?", self.cfg.storage_api_base_url, self.cfg.bucket);
+        let mut qp = Vec::new();
+        if !opts.prefix.is_empty() {
+            qp.push(format!("prefix={}", Self::encode_key(&opts.prefix)));
+        }
+        if !opts.delimiter.is_empty() {
+            qp.push(format!("delimiter={}", Self::encode_key(&opts.delimiter)));
+        }
+        if !opts.cursor.is_empty() {
+            qp.push(format!("pageToken={}", Self::encode_key(&opts.cursor)));
+        }
+        if opts.limit > 0 {
+            qp.push(format!("maxResults={}", opts.limit.min(1000)));
+        }
+        url.push_str(&qp.join("&"));
+
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .get(&url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .map_err(|e| self.err("list", &opts.prefix, Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            return Err(self.err("list", &opts.prefix, Self::map_status(st, &text)));
+        }
+        let lr: GcsListResponse = resp
+            .json()
+            .await
+            .map_err(|e| self.err("list", &opts.prefix, Error::new(Kind::Other, e.to_string())))?;
+        let is_truncated = !lr.next_page_token.is_empty();
+        Ok(ListResult {
+            objects: lr.items.into_iter().map(|g| self.to_object(g)).collect(),
+            common_prefixes: lr.prefixes,
+            next_cursor: lr.next_page_token,
+            is_truncated,
+        })
+    }
+
+    async fn presign_get(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
+        let vkey = ValidatedKey::parse(key)?;
+        self.sign_v4_url("GET", &vkey, opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY))
+    }
+
+    async fn presign_put(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
+        let vkey = ValidatedKey::parse(key)?;
+        self.sign_v4_url("PUT", &vkey, opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY))
+    }
+
+    fn resolve_url(&self, key: &str) -> Result<String> {
+        let vkey = ValidatedKey::parse(key)?;
+        if !self.cfg.public_base_url.is_empty() {
+            return Ok(format!(
+                "{}/{}",
+                self.cfg.public_base_url,
+                vkey.escape_url_path()
+            ));
+        }
+        Ok(format!(
+            "https://storage.googleapis.com/{}/{}",
+            self.cfg.bucket,
+            vkey.escape_url_path()
+        ))
+    }
+
+    async fn create_multipart(&self, obj: &Object, _opts: &PutOptions) -> Result<String> {
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        let id = uuid::Uuid::new_v4().to_string();
+        self.sessions.write().insert(
+            id.clone(),
+            MultipartSession {
+                key: vkey,
+                obj: obj.clone(),
+                parts: BTreeMap::new(),
+            },
+        );
+        Ok(id)
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: Body,
+        size: i64,
+    ) -> Result<String> {
+        let vkey = ValidatedKey::parse(key)?;
+        let pnum = PartNumber::from_i32(part_number)?;
+        let exact = u64::try_from(size)
+            .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SizeMismatch))?;
+        let mut sr = SizeReader::new(body, Some(exact));
+        let mut data = Vec::new();
+        sr.read_to_end(&mut data)
+            .await
+            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+        let etag = format!("\"{}\"", hex::encode(Md5::digest(&data)));
+        let mut map = self.sessions.write();
+        match map.get_mut(upload_id) {
+            Some(s) if s.key == vkey => {
+                s.parts.insert(pnum, (data, etag.clone()));
+                Ok(etag)
+            }
+            _ => Err(self.err("upload_part", vkey.as_str(), Kind::SessionNotFound)),
+        }
+    }
+
+    async fn complete_multipart(
+        &self,
+        obj: &Object,
+        upload_id: &str,
+        parts: &[CompletedPart],
+    ) -> Result<Object> {
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        if parts.is_empty() {
+            return Err(self.err(
+                "complete_multipart",
+                vkey.as_str(),
+                Kind::MultipartInvalidState,
+            ));
+        }
+        let mut nums = Vec::with_capacity(parts.len());
+        for p in parts {
+            nums.push(PartNumber::from_i32(p.part_number)?);
+        }
+        nums.sort_unstable();
+        if nums.windows(2).any(|w| w.first() == w.get(1)) {
+            return Err(self.err(
+                "complete_multipart",
+                vkey.as_str(),
+                Kind::MultipartInvalidState,
+            ));
+        }
+        let (merged, mut session_obj) = {
+            let map = self.sessions.read();
+            let Some(sess) = map.get(upload_id) else {
+                return Err(self.err("complete_multipart", vkey.as_str(), Kind::SessionNotFound));
+            };
+            if sess.key != vkey {
+                return Err(self.err("complete_multipart", vkey.as_str(), Kind::SessionNotFound));
+            }
+            let mut merged = Vec::new();
+            for n in &nums {
+                let (bytes, _) = sess.parts.get(n).ok_or_else(|| {
+                    self.err(
+                        "complete_multipart",
+                        vkey.as_str(),
+                        Error::new(Kind::Other, format!("missing part {}", n.get())),
+                    )
+                })?;
+                merged.extend_from_slice(bytes);
+            }
+            (merged, sess.obj.clone())
+        };
+        if !obj.id.is_empty() {
+            session_obj.id.clone_from(&obj.id);
+        }
+        if !obj.metadata.is_empty() {
+            session_obj.metadata.clone_from(&obj.metadata);
+        }
+        let stored = self
+            .upload_bytes(&vkey, &session_obj, merged, &PutOptions::default())
+            .await?;
+        self.sessions.write().remove(upload_id);
+        Ok(stored)
+    }
+
+    async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        let _ = ValidatedKey::parse(key)?;
+        self.sessions.write().remove(upload_id);
+        Ok(())
+    }
+
+    async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
+        let vkey = ValidatedKey::parse(key)?;
+        let map = self.sessions.read();
+        match map.get(upload_id) {
+            Some(s) if s.key == vkey => Ok(s
+                .parts
+                .iter()
+                .map(|(n, (d, etag))| CompletedPart {
+                    part_number: n.as_i32(),
+                    etag: etag.clone(),
+                    size: i64::try_from(d.len()).unwrap_or(i64::MAX),
+                })
+                .collect()),
+            _ => Err(self.err("list_parts", vkey.as_str(), Kind::SessionNotFound)),
+        }
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.sessions.write().clear();
+        Ok(())
+    }
+
+    fn permanent_deleter(&self) -> Option<&dyn PermanentDeleter> {
+        Some(self)
+    }
+}
+
+#[async_trait]
+impl PermanentDeleter for GcsDriver {
+    async fn permanent_delete(&self, key: &str) -> Result<()> {
+        let vkey = ValidatedKey::parse(key)?;
+        // List all object generations and purge each explicitly.
+        let url = format!(
+            "{}/b/{}/o?versions=true&prefix={}",
+            self.cfg.storage_api_base_url,
+            self.cfg.bucket,
+            Self::encode_key(vkey.as_str())
+        );
+        let auth = self.bearer_header().await?;
+        let resp = self
+            .http
+            .get(&url)
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .map_err(|e| self.err("permanent_delete", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        if resp.status().is_success()
+            && let Ok(lr) = resp.json::<GcsListResponse>().await
+        {
+            let matching: Vec<GcsObject> = lr
+                .items
+                .into_iter()
+                .filter(|g| g.name == vkey.as_str())
+                .collect();
+            if !matching.is_empty() {
+                for g in matching {
+                    let del_url = if g.generation.is_empty() {
+                        format!(
+                            "{}/b/{}/o/{}",
+                            self.cfg.storage_api_base_url,
+                            self.cfg.bucket,
+                            Self::encode_key(&g.name)
+                        )
+                    } else {
+                        format!(
+                            "{}/b/{}/o/{}?generation={}",
+                            self.cfg.storage_api_base_url,
+                            self.cfg.bucket,
+                            Self::encode_key(&g.name),
+                            g.generation
+                        )
+                    };
+                    let _ = self
+                        .http
+                        .delete(&del_url)
+                        .header("authorization", auth.clone())
+                        .send()
+                        .await;
+                }
+                return Ok(());
+            }
+        }
+        self.delete(vkey.as_str()).await
+    }
+
+    async fn permanent_delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+        let mut deleted = Vec::with_capacity(keys.len());
+        for k in keys {
+            let vk = ValidatedKey::parse(k)?;
+            self.permanent_delete(vk.as_str()).await?;
+            deleted.push(vk.into_inner());
+        }
+        Ok(deleted)
+    }
+}

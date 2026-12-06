@@ -1,0 +1,38 @@
+[package]
+name = "blobkit-gcs"
+description = "Pure-Rust Google Cloud Storage driver for BlobKit with metadata preservation and V4 Signed URLs."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+blobkit-core.workspace = true
+blobkit-gdrive.workspace = true
+chrono.workspace = true
+futures.workspace = true
+hex.workspace = true
+md-5.workspace = true
+parking_lot.workspace = true
+pem.workspace = true
+percent-encoding.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+blobkit-testutil.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread"] }
+uuid.workspace = true
+
+[lints]
+workspace = true

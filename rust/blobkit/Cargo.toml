@@ -8,15 +8,27 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-default = ["fs", "sql", "testutil"]
+default = ["fs", "sql", "s3", "gdrive", "gcs", "azure", "sftp", "webdav", "testutil"]
 fs = ["dep:blobkit-fs"]
 sql = ["dep:blobkit-sql"]
+s3 = ["dep:blobkit-s3"]
+gdrive = ["dep:blobkit-gdrive"]
+gcs = ["dep:blobkit-gcs"]
+azure = ["dep:blobkit-azure"]
+sftp = ["dep:blobkit-sftp"]
+webdav = ["dep:blobkit-webdav"]
 testutil = ["dep:blobkit-testutil"]
 
 [dependencies]
 blobkit-core.workspace = true
 blobkit-fs = { workspace = true, optional = true }
 blobkit-sql = { workspace = true, optional = true }
+blobkit-s3 = { workspace = true, optional = true }
+blobkit-gdrive = { workspace = true, optional = true }
+blobkit-gcs = { workspace = true, optional = true }
+blobkit-azure = { workspace = true, optional = true }
+blobkit-sftp = { workspace = true, optional = true }
+blobkit-webdav = { workspace = true, optional = true }
 blobkit-testutil = { workspace = true, optional = true }
 
 [dev-dependencies]

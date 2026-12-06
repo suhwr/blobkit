@@ -8,6 +8,12 @@ members = [
     "crates/blobkit-core",
     "crates/blobkit-fs",
     "crates/blobkit-sql",
+    "crates/blobkit-s3",
+    "crates/blobkit-gdrive",
+    "crates/blobkit-gcs",
+    "crates/blobkit-azure",
+    "crates/blobkit-sftp",
+    "crates/blobkit-webdav",
     "crates/blobkit-testutil",
     "blobkit",
 ]
@@ -24,6 +30,12 @@ license = "MIT"
 blobkit-core = { path = "crates/blobkit-core" }
 blobkit-fs = { path = "crates/blobkit-fs" }
 blobkit-sql = { path = "crates/blobkit-sql" }
+blobkit-s3 = { path = "crates/blobkit-s3" }
+blobkit-gdrive = { path = "crates/blobkit-gdrive" }
+blobkit-gcs = { path = "crates/blobkit-gcs" }
+blobkit-azure = { path = "crates/blobkit-azure" }
+blobkit-sftp = { path = "crates/blobkit-sftp" }
+blobkit-webdav = { path = "crates/blobkit-webdav" }
 blobkit-testutil = { path = "crates/blobkit-testutil" }
 
 # Core / async / concurrency
@@ -38,12 +50,19 @@ pin-project-lite = "0.2"
 tokio = { version = "1", features = ["io-util", "sync", "rt", "macros", "time", "fs"] }
 tokio-util = { version = "0.7", features = ["rt", "io"] }
 
-# Security / crypto / parsing
+# Security / crypto / parsing / HTTP
+base64 = "0.22"
 hex = "0.4"
+hmac = "0.12"
+http = "1"
+httpdate = "1"
 md-5 = "0.10"
 mime_guess = { version = "2", default-features = false }
+pem = "3"
 percent-encoding = "2"
 regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "json"] }
+ring = "0.17"
 rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -51,10 +70,12 @@ sha2 = "0.10"
 subtle = "2"
 thiserror = "2"
 tracing = "0.1"
+url = "2"
 uuid = { version = "1", features = ["v4", "v7"] }
 zeroize = "1"
 
 # Testing / dev
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio", "query"] }
 tempfile = "3"
 
 [workspace.lints.rust]
