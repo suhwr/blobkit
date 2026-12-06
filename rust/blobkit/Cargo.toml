@@ -1,31 +1,31 @@
 [package]
 name = "blobkit"
-description = "Object storage abstraction with a metadata registry (Rust port of github.com/suhwr/blobkit)."
+description = "Safe, modular, high-performance Rust rebuild of BlobKit with Go storage/schema compatibility."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-license = "MIT"
+license.workspace = true
+
+[features]
+default = ["fs", "testutil"]
+fs = ["dep:blobkit-fs"]
+testutil = ["dep:blobkit-testutil"]
 
 [dependencies]
-thiserror.workspace = true
-async-trait.workspace = true
+blobkit-core.workspace = true
+blobkit-fs = { workspace = true, optional = true }
+blobkit-testutil = { workspace = true, optional = true }
+
+[dev-dependencies]
+blobkit-testutil.workspace = true
 chrono.workspace = true
 hex.workspace = true
 md-5.workspace = true
-mime_guess.workspace = true
-uuid.workspace = true
-percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-tokio.workspace = true
-
-[dev-dependencies]
-chrono = "0.4"
-hex = "0.4"
-md-5 = "0.10"
-tempfile = "3"
+tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread"] }
 
 [lints]

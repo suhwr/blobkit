@@ -1,0 +1,20 @@
+[package]
+name = "blobkit-testutil"
+description = "Driver conformance suite, deterministic FaultDriver, and differential testing helpers for BlobKit."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+async-trait.workspace = true
+blobkit-core.workspace = true
+chrono.workspace = true
+hex.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -15,7 +15,7 @@ pub fn check_preconditions(
     etag: &str,
     mod_time: Option<DateTime<Utc>>,
     o: &GetOptions,
-) -> Result<(), Kind> {
+) -> std::result::Result<(), Kind> {
     let t = etag.trim();
     let is_weak = t.starts_with("W/");
     let clean = t.strip_prefix("W/").unwrap_or(t).trim_matches('"');
@@ -149,7 +149,6 @@ mod tests {
             }),
             Ok(())
         );
-        // 1-second precision: same second counts as "not modified since".
         let same = Utc.with_ymd_and_hms(2026, 1, 1, 0, 0, 10).unwrap();
         assert_eq!(
             ok(GetOptions {
@@ -179,7 +178,6 @@ mod tests {
             }),
             Err(Kind::PreconditionFailed)
         );
-        // If-None-Match disables If-Modified-Since; If-Match disables If-Unmodified-Since.
         assert_eq!(
             ok(GetOptions {
                 if_none_match: "\"zzz\"".into(),

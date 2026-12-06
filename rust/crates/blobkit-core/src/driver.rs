@@ -1,8 +1,8 @@
 //! The storage driver contract (`driver.go`; normative text in `docs/driver_contract.md`).
 //!
-//! Go passes a `context.Context`; in Rust an operation is cancelled by dropping its future and
-//! bounded with `tokio::time::timeout`. A dropped `put` must not leave a partial object visible
-//! (contract `ContextCancellation`).
+//! Cancellation in Rust is dropping the future (typically via `tokio::time::timeout` or
+//! `CancellationToken`). Every driver MUST ensure a dropped `put` or `upload_part` leaves no
+//! partial object visible (contract `ContextCancellation`).
 
 use async_trait::async_trait;
 
@@ -12,7 +12,7 @@ use crate::object::{
     PresignOptions, PresignedUrl, PutOptions,
 };
 
-/// Go `Driver`.
+/// Core storage driver contract implemented by every BlobKit backend.
 #[async_trait]
 pub trait Driver: Send + Sync {
     fn name(&self) -> &str;
@@ -50,10 +50,17 @@ pub trait Driver: Send + Sync {
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>>;
 
     async fn close(&self) -> Result<()>;
+
+    /// Explicit Rust capability hook replacing Go's runtime `driver.(PermanentDeleter)` cast.
+    ///
+    /// Drivers whose normal `delete` is soft (versioned S3/GCS buckets, GDrive trash) override
+    /// this to return `Some(self)`.
+    fn permanent_deleter(&self) -> Option<&dyn PermanentDeleter> {
+        None
+    }
 }
 
-/// Go `PermanentDeleter`: drivers whose `delete` is soft (versioned buckets, trash) and that
-/// can also purge.
+/// Optional purge interface for drivers whose `delete` is soft (versioned buckets, trash).
 #[async_trait]
 pub trait PermanentDeleter: Send + Sync {
     async fn permanent_delete(&self, key: &str) -> Result<()>;

@@ -1,38 +1,74 @@
-# Rust port of blobkit (branch `rust-port`). Spec and acceptance criteria:
-# ../docs/driver_contract.md, ../docs/guarantees.md, and shiro-rs
-# docs/reengineering/BLOBKIT_SPECIFICATION.md. Ported from Go commit c54381c.
+# Rust rebuild of blobkit (branch `rust-rebuild`).
+# Architecture & plan: ./PLAN.md
+# Behavioral spec: ../docs/driver_contract.md, ../docs/guarantees.md, ../docs/claims_audit.md.
+# Wire/storage compatibility target: Go commit c54381c.
 [workspace]
 resolver = "3"
-members = ["blobkit"]
+members = [
+    "crates/blobkit-core",
+    "crates/blobkit-fs",
+    "crates/blobkit-testutil",
+    "blobkit",
+]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
 publish = false
+license = "MIT"
 
 [workspace.dependencies]
-thiserror = "2"
+# Internal crates
+blobkit-core = { path = "crates/blobkit-core" }
+blobkit-fs = { path = "crates/blobkit-fs" }
+blobkit-testutil = { path = "crates/blobkit-testutil" }
+
+# Core / async / concurrency
 async-trait = "0.1"
+arc-swap = "1"
+bytes = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde", "std"] }
+futures = "0.3"
+once_cell = "1"
+parking_lot = "0.12"
+pin-project-lite = "0.2"
+tokio = { version = "1", features = ["io-util", "sync", "rt", "macros", "time", "fs"] }
+tokio-util = { version = "0.7", features = ["rt", "io"] }
+
+# Security / crypto / parsing
 hex = "0.4"
 md-5 = "0.10"
 mime_guess = { version = "2", default-features = false }
-uuid = { version = "1", features = ["v4", "v7"] }
 percent-encoding = "2"
+regex = "1"
+rustix = { version = "1", features = ["fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tokio = { version = "1", features = ["io-util", "sync", "rt", "macros", "time", "fs"] }
+subtle = "2"
+thiserror = "2"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4", "v7"] }
+zeroize = "1"
+
+# Testing / dev
+tempfile = "3"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]
-unwrap_used = "warn"
-expect_used = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "deny"
+todo = "deny"
+unimplemented = "deny"
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
 
-# Shared host with production services: small debug builds (shiro-rs WORK_LOG 2026-12-05).
+# Shared host with production services: keep debug builds lean.
 [profile.dev]
 debug = "line-tables-only"
 incremental = false

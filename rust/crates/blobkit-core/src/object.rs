@@ -1,5 +1,7 @@
-//! Object model (`object.go`, `driver.go`, `url.go` at Go `c54381c`). JSON names match Go, so
-//! records and API payloads stay interchangeable with the Go runtimes.
+//! Object model (`object.go`, `driver.go`, `url.go` at Go `c54381c`).
+//!
+//! JSON field names and enum strings match Go verbatim so records, sidecars, and API payloads
+//! remain 100% interchangeable between Go and Rust runtimes.
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -19,10 +21,21 @@ pub enum Visibility {
 }
 
 impl Visibility {
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             Visibility::Public => "public",
             Visibility::Private => "private",
+        }
+    }
+
+    /// Parses a persisted Go visibility string (`public` / `private`).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "public" => Some(Self::Public),
+            "private" => Some(Self::Private),
+            _ => None,
         }
     }
 }
@@ -39,12 +52,43 @@ pub enum LifecycleState {
 }
 
 impl LifecycleState {
-    pub fn as_str(self) -> &'static str {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
         match self {
             LifecycleState::Pending => "pending",
             LifecycleState::Committed => "committed",
             LifecycleState::Aborted => "aborted",
             LifecycleState::Deleted => "deleted",
+        }
+    }
+
+    /// Parses a persisted Go lifecycle status string (case-insensitive for SQL compat).
+    #[must_use]
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "pending" => Some(Self::Pending),
+            "committed" => Some(Self::Committed),
+            "aborted" => Some(Self::Aborted),
+            "deleted" => Some(Self::Deleted),
+            _ => None,
+        }
+    }
+
+    /// Returns whether this state is readable by normal `Get`/`Head` operations.
+    #[must_use]
+    pub const fn is_readable(self) -> bool {
+        matches!(self, Self::Committed)
+    }
+
+    /// Validates whether transitioning from `self` to `next` is legal in the lifecycle FSM.
+    #[must_use]
+    pub const fn can_transition_to(self, next: Self) -> bool {
+        match (self, next) {
+            (Self::Pending, Self::Committed | Self::Aborted | Self::Deleted) => true,
+            (Self::Committed, Self::Deleted | Self::Committed) => true,
+            (Self::Deleted, Self::Committed | Self::Deleted) => true, // restore or idempotent delete
+            (Self::Aborted, Self::Aborted | Self::Deleted) => true,
+            _ => false,
         }
     }
 }
@@ -91,7 +135,8 @@ pub struct Object {
 }
 
 impl Object {
-    /// An object to write at `key`.
+    /// Creates a minimal object referencing `key`.
+    #[must_use]
     pub fn at(key: impl Into<String>) -> Self {
         Self {
             key: key.into(),
@@ -100,15 +145,16 @@ impl Object {
     }
 }
 
-/// A request or response body.
+/// A streaming request or response body.
 pub type Body = Pin<Box<dyn AsyncRead + Send>>;
 
-/// Body from bytes.
+/// Creates a [`Body`] from an in-memory byte buffer.
+#[must_use]
 pub fn body(data: impl Into<Vec<u8>>) -> Body {
     Box::pin(std::io::Cursor::new(data.into()))
 }
 
-/// Go `ObjectReader`: object plus its body.
+/// Go `ObjectReader`: object metadata paired with its streaming payload.
 pub struct ObjectReader {
     pub object: Object,
     pub body: Body,
@@ -123,16 +169,30 @@ impl std::fmt::Debug for ObjectReader {
 }
 
 impl ObjectReader {
-    /// Reads the whole body.
+    /// Reads the entire body into memory.
     pub async fn bytes(mut self) -> crate::Result<Vec<u8>> {
         use tokio::io::AsyncReadExt;
         let mut v = Vec::new();
         self.body.read_to_end(&mut v).await?;
         Ok(v)
     }
+
+    /// Reads the entire body into memory up to `max_bytes`, failing with
+    /// [`crate::Kind::MemoryBudgetExceeded`] if the stream exceeds the cap.
+    pub async fn bytes_bounded(self, max_bytes: usize) -> crate::Result<Vec<u8>> {
+        use tokio::io::AsyncReadExt;
+        let mut v = Vec::new();
+        let cap = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+        let limit = cap.saturating_add(1);
+        self.body.take(limit).read_to_end(&mut v).await?;
+        if v.len() > max_bytes {
+            return Err(crate::Kind::MemoryBudgetExceeded.into());
+        }
+        Ok(v)
+    }
 }
 
-/// Go `PutOptions` (fields used by drivers; registry/policy fields arrive with the client).
+/// Go `PutOptions`.
 #[derive(Debug, Clone, Default)]
 pub struct PutOptions {
     pub id: String,
@@ -157,6 +217,7 @@ pub struct PutOptions {
 }
 
 impl PutOptions {
+    #[must_use]
     pub fn sized(size: usize) -> Self {
         Self {
             size: i64::try_from(size).unwrap_or(i64::MAX),
@@ -235,7 +296,8 @@ impl Capability {
     pub const COPY: Self = Self(1 << 6);
     pub const MULTIPART_SESSION: Self = Self(1 << 7);
 
-    pub fn has(self, c: Self) -> bool {
+    #[must_use]
+    pub const fn has(self, c: Self) -> bool {
         self.0 & c.0 == c.0
     }
 }

@@ -1,22 +1,24 @@
-//! Rust port of blobkit. The port follows the order in shiro-rs
-//! `docs/reengineering/BLOBKIT_SPECIFICATION.md` §5: core contract, memory + fs drivers,
-//! conformance suite, then s3 + SQL registry + key + lifecycle, gdrive, the rest.
+//! BlobKit Rust Facade Crate.
 //!
-//! Status: error model, object model, key validation, preconditions, exact-size reader, the
-//! `Driver` contract, the memory driver and the contract suite (`testutil`).
+//! Re-exports [`blobkit_core`] and optional storage providers, registries, and test utilities
+//! behind Cargo feature flags.
 
-pub mod driver;
-pub mod error;
-pub mod key;
-pub mod object;
-pub mod preconditions;
-pub mod provider;
-pub mod size_reader;
-pub mod testutil;
-
-pub use driver::{Driver, PermanentDeleter};
-pub use error::{Error, Kind, Result, is_permanent, is_transient};
-pub use object::{
-    Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
-    ObjectReader, PresignOptions, PresignedUrl, PutOptions, Visibility, body,
+pub use blobkit_core::{
+    Body, ByteRange, Capability, CompletedPart, Driver, Error, ExpectedSize, GetOptions, Kind,
+    LifecycleState, ListOptions, ListResult, MAX_KEY_LENGTH, Object, ObjectReader, PartNumber,
+    PermanentDeleter, PresignOptions, PresignedUrl, PutOptions, Result, RetryClass, SecretString,
+    ValidatedKey, Visibility, body, driver, error, escape_url_path, format_error, is_not_found,
+    is_permanent, is_precondition_failed, is_provider_unavailable, is_quota_exceeded,
+    is_security_violation, is_transient, key, object, preconditions, sanitize_error_message,
+    secret, size_reader, types, validate_key,
 };
+
+#[cfg(feature = "testutil")]
+pub use blobkit_testutil as testutil;
+
+/// Storage provider implementations.
+pub mod provider {
+    pub use blobkit_core::provider::memory;
+    #[cfg(feature = "fs")]
+    pub use blobkit_fs as fs;
+}

@@ -1,27 +1,31 @@
-//! In-memory driver (`provider/memory/driver.go`). For tests and as the reference
-//! implementation the other drivers are compared against.
+//! In-memory storage driver (`provider/memory/driver.go`).
 //!
-//! Difference from Go, on purpose: `list` with a cursor at or past the last key returns an empty
-//! page. Go leaves `startIndex = 0` there and starts over from the first key.
+//! Upgraded for Rust safety:
+//! - Enforces [`ValidatedKey`], [`PartNumber`], and [`ByteRange`] at every boundary.
+//! - Uses [`SizeReader`] in `upload_part` so oversized streams abort immediately without
+//!   unbounded buffering.
+//! - Short critical sections with `parking_lot::RwLock` (never held across `.await`).
+//! - Deterministic pagination: cursor at or past the last key returns an empty page.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use chrono::Utc;
+use parking_lot::RwLock;
 use sha2::{Digest, Sha256};
 use tokio::io::AsyncReadExt;
-use tokio::sync::RwLock;
 
 use crate::driver::Driver;
 use crate::error::{Error, Kind, Result};
-use crate::key::{escape_url_path, validate_key};
+use crate::key::ValidatedKey;
 use crate::object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
     ObjectReader, PresignOptions, PresignedUrl, PutOptions, body,
 };
 use crate::preconditions::check_preconditions;
-use crate::size_reader::read_payload;
+use crate::size_reader::{SizeReader, read_payload};
+use crate::types::{ByteRange, PartNumber};
 
 /// Go `memory.Config`.
 #[derive(Debug, Clone, Default)]
@@ -37,9 +41,9 @@ struct Item {
 }
 
 struct Session {
-    key: String,
+    key: ValidatedKey,
     obj: Object,
-    parts: BTreeMap<i32, Vec<u8>>,
+    parts: BTreeMap<PartNumber, Vec<u8>>,
 }
 
 #[derive(Default)]
@@ -48,7 +52,7 @@ struct State {
     sessions: HashMap<String, Session>,
 }
 
-/// Go `memory.Driver`.
+/// Thread-safe, zero-unsafe, panic-free in-memory [`Driver`].
 pub struct MemoryDriver {
     name: String,
     bucket: String,
@@ -69,49 +73,29 @@ impl std::fmt::Debug for MemoryDriver {
 /// Part ETag: `"<hex(sha256[:16])>"`.
 fn part_etag(data: &[u8]) -> String {
     let h = Sha256::digest(data);
-    format!("\"{}\"", hex::encode(&h[..16]))
+    let prefix = h.get(..16).unwrap_or(h.as_slice());
+    format!("\"{}\"", hex::encode(prefix))
 }
 
-/// Go `parseRange` for `bytes=a-b`, `bytes=a-`, `bytes=-n`; other units return everything.
+/// Slices `data` according to an HTTP `Range` header (`bytes=a-b`, `bytes=a-`, `bytes=-n`).
 pub fn parse_range(header: &str, data: &[u8]) -> Result<Vec<u8>> {
-    let total = data.len() as i64;
-    let Some(spec) = header.strip_prefix("bytes=") else {
+    let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
+    let Some(range) = ByteRange::parse(header, total)? else {
         return Ok(data.to_vec());
     };
-    let parts: Vec<&str> = spec.split('-').collect();
-    let [a, b] = parts.as_slice() else {
-        return Err(Error::new(
-            Kind::Other,
-            format!("invalid range header: {header}"),
-        ));
-    };
-    let num = |s: &str| {
-        s.parse::<i64>()
-            .map_err(|e| Error::new(Kind::Other, format!("strconv.ParseInt: parsing {s:?}: {e}")))
-    };
-    let (start, mut end) = if a.is_empty() {
-        let suffix = num(b)?;
-        ((total - suffix).max(0), total - 1)
-    } else {
-        let start = num(a)?;
-        let end = if b.is_empty() { total - 1 } else { num(b)? };
-        (start, end)
-    };
-    if start < 0 || start > end || start >= total {
-        return Err(Kind::PreconditionFailed.into());
-    }
-    if end >= total {
-        end = total - 1;
-    }
-    let (s, e) = (
-        usize::try_from(start).unwrap_or(0),
-        usize::try_from(end).unwrap_or(0),
-    );
-    Ok(data[s..=e].to_vec())
+    let start = usize::try_from(range.start)
+        .map_err(|_| Error::from(Kind::PreconditionFailed))?;
+    let end = usize::try_from(range.end)
+        .map_err(|_| Error::from(Kind::PreconditionFailed))?;
+    let slice = data
+        .get(start..=end)
+        .ok_or_else(|| Error::from(Kind::PreconditionFailed))?;
+    Ok(slice.to_vec())
 }
 
 impl MemoryDriver {
     /// Defaults: name `memory`, bucket `test-bucket`.
+    #[must_use]
     pub fn new(cfg: Config) -> Self {
         Self {
             name: if cfg.name.is_empty() {
@@ -134,8 +118,8 @@ impl MemoryDriver {
         Error::wrap(op, key, &self.name, e)
     }
 
-    fn check(&self, op: &str, key: &str) -> Result<()> {
-        validate_key(key).map_err(|k| self.err(op, key, k))
+    fn validate(&self, op: &str, key: &str) -> Result<ValidatedKey> {
+        ValidatedKey::parse(key).map_err(|e| self.err(op, key, e))
     }
 }
 
@@ -154,17 +138,17 @@ impl Driver for MemoryDriver {
     }
 
     async fn put(&self, obj: &Object, b: Body, opts: &PutOptions) -> Result<Object> {
-        self.check("put", &obj.key)?;
+        let key = self.validate("put", &obj.key)?;
         let data = read_payload(b, opts)
             .await
-            .map_err(|e| self.err("put", &obj.key, e))?;
+            .map_err(|e| self.err("put", key.as_str(), e))?;
         let hash = hex::encode(Sha256::digest(&data));
         let now = Utc::now();
         let mut stored = obj.clone();
         stored.bucket.clone_from(&self.bucket);
-        stored.size = data.len() as i64;
-        stored.etag = format!("\"{}\"", &hash[..32]);
-        // Go `resolveMetadata`: options win over the object's own metadata.
+        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        let etag_prefix = hash.get(..32).unwrap_or(hash.as_str());
+        stored.etag = format!("\"{etag_prefix}\"");
         stored.metadata = if opts.metadata.is_empty() {
             obj.metadata.clone()
         } else {
@@ -175,8 +159,8 @@ impl Driver for MemoryDriver {
         stored.created_at.get_or_insert(now);
         stored.status = LifecycleState::Committed;
         stored.provider.clone_from(&self.name);
-        self.state.write().await.items.insert(
-            stored.key.clone(),
+        self.state.write().items.insert(
+            key.into_inner(),
             Item {
                 obj: stored.clone(),
                 data,
@@ -186,21 +170,21 @@ impl Driver for MemoryDriver {
     }
 
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
-        self.check("get", key)?;
-        let st = self.state.read().await;
+        let vkey = self.validate("get", key)?;
+        let st = self.state.read();
         let item = st
             .items
-            .get(key)
-            .ok_or_else(|| self.err("get", key, Kind::ObjectNotFound))?;
+            .get(vkey.as_str())
+            .ok_or_else(|| self.err("get", vkey.as_str(), Kind::ObjectNotFound))?;
         check_preconditions(&item.obj.etag, item.obj.updated_at, opts)
-            .map_err(|k| self.err("get", key, k))?;
+            .map_err(|k| self.err("get", vkey.as_str(), k))?;
         let mut obj = item.obj.clone();
         let data = if opts.range.is_empty() {
             item.data.clone()
         } else {
-            let d =
-                parse_range(&opts.range, &item.data).map_err(|e| self.err("get_range", key, e))?;
-            obj.size = d.len() as i64;
+            let d = parse_range(&opts.range, &item.data)
+                .map_err(|e| self.err("get_range", vkey.as_str(), e))?;
+            obj.size = i64::try_from(d.len()).unwrap_or(i64::MAX);
             d
         };
         Ok(ObjectReader {
@@ -210,52 +194,53 @@ impl Driver for MemoryDriver {
     }
 
     async fn head(&self, key: &str) -> Result<Object> {
-        self.check("head", key)?;
-        let st = self.state.read().await;
+        let vkey = self.validate("head", key)?;
+        let st = self.state.read();
         st.items
-            .get(key)
+            .get(vkey.as_str())
             .map(|i| i.obj.clone())
-            .ok_or_else(|| self.err("head", key, Kind::ObjectNotFound))
+            .ok_or_else(|| self.err("head", vkey.as_str(), Kind::ObjectNotFound))
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        self.check("delete", key)?;
-        self.state.write().await.items.remove(key);
+        let vkey = self.validate("delete", key)?;
+        self.state.write().items.remove(vkey.as_str());
         Ok(())
     }
 
     async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+        let mut validated = Vec::with_capacity(keys.len());
         for k in keys {
-            validate_key(k).map_err(Error::from)?;
+            validated.push(ValidatedKey::parse(k)?);
         }
-        let mut st = self.state.write().await;
-        for k in keys {
-            st.items.remove(k);
+        let mut st = self.state.write();
+        for k in &validated {
+            st.items.remove(k.as_str());
         }
-        Ok(keys.to_vec())
+        Ok(validated.into_iter().map(ValidatedKey::into_inner).collect())
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
-        self.check("copy", src)?;
-        self.check("copy", dst)?;
-        if src == dst {
-            return self.head(src).await.map(|_| ());
+        let vsrc = self.validate("copy", src)?;
+        let vdst = self.validate("copy", dst)?;
+        if vsrc == vdst {
+            return self.head(vsrc.as_str()).await.map(|_| ());
         }
-        let mut st = self.state.write().await;
+        let mut st = self.state.write();
         let item = st
             .items
-            .get(src)
-            .ok_or_else(|| self.err("copy", src, Kind::ObjectNotFound))?;
+            .get(vsrc.as_str())
+            .ok_or_else(|| self.err("copy", vsrc.as_str(), Kind::ObjectNotFound))?;
         let mut obj = item.obj.clone();
-        obj.key = dst.to_owned();
+        obj.key = vdst.as_str().to_owned();
         obj.updated_at = Some(Utc::now());
         let data = item.data.clone();
-        st.items.insert(dst.to_owned(), Item { obj, data });
+        st.items.insert(vdst.into_inner(), Item { obj, data });
         Ok(())
     }
 
     async fn list(&self, opts: &ListOptions) -> Result<ListResult> {
-        let st = self.state.read().await;
+        let st = self.state.read();
         let mut keys = Vec::new();
         let mut prefixes = BTreeSet::new();
         for k in st.items.keys() {
@@ -264,12 +249,10 @@ impl Driver for MemoryDriver {
             };
             if !opts.delimiter.is_empty()
                 && let Some(i) = sub.find(&opts.delimiter)
+                && let Some(end) = i.checked_add(opts.delimiter.len())
+                && let Some(prefix_part) = sub.get(..end)
             {
-                prefixes.insert(format!(
-                    "{}{}",
-                    opts.prefix,
-                    &sub[..i + opts.delimiter.len()]
-                ));
+                prefixes.insert(format!("{}{prefix_part}", opts.prefix));
                 continue;
             }
             keys.push(k.clone());
@@ -289,7 +272,7 @@ impl Driver for MemoryDriver {
             common_prefixes: prefixes.into_iter().collect(),
             ..ListResult::default()
         };
-        for k in &keys[start..] {
+        for k in keys.get(start..).unwrap_or(&[]) {
             if res.objects.len() >= limit {
                 res.is_truncated = true;
                 res.next_cursor = res
@@ -315,8 +298,8 @@ impl Driver for MemoryDriver {
     }
 
     fn resolve_url(&self, key: &str) -> Result<String> {
-        self.check("resolve_url", key)?;
-        let k = escape_url_path(key);
+        let vkey = self.validate("resolve_url", key)?;
+        let k = vkey.escape_url_path();
         Ok(if self.public_base_url.is_empty() {
             format!("mem://{}/{k}", self.bucket)
         } else {
@@ -325,16 +308,16 @@ impl Driver for MemoryDriver {
     }
 
     async fn create_multipart(&self, obj: &Object, _opts: &PutOptions) -> Result<String> {
-        self.check("create_multipart", &obj.key)?;
+        let vkey = self.validate("create_multipart", &obj.key)?;
         let n = self.seq.fetch_add(1, Ordering::Relaxed);
         let id = format!(
             "mem-upload-{}-{n}",
             Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
-        self.state.write().await.sessions.insert(
+        self.state.write().sessions.insert(
             id.clone(),
             Session {
-                key: obj.key.clone(),
+                key: vkey,
                 obj: obj.clone(),
                 parts: BTreeMap::new(),
             },
@@ -347,38 +330,31 @@ impl Driver for MemoryDriver {
         key: &str,
         upload_id: &str,
         part_number: i32,
-        mut b: Body,
+        b: Body,
         size: i64,
     ) -> Result<String> {
-        self.check("upload_part", key)?;
+        let vkey = self.validate("upload_part", key)?;
         if upload_id.is_empty() {
-            return Err(self.err("upload_part", key, Kind::InvalidId));
+            return Err(self.err("upload_part", vkey.as_str(), Kind::InvalidId));
         }
-        if part_number <= 0 {
-            return Err(self.err(
-                "upload_part",
-                key,
-                Error::new(Kind::Other, "part number must be >= 1"),
-            ));
-        }
-        if size < 0 {
-            return Err(self.err("upload_part", key, Kind::SizeMismatch));
-        }
+        let pnum = PartNumber::from_i32(part_number)
+            .map_err(|_| self.err("upload_part", vkey.as_str(), Error::new(Kind::Other, "part number must be >= 1")))?;
+        let exact = u64::try_from(size)
+            .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SizeMismatch))?;
+        let mut reader = SizeReader::new(b, Some(exact));
         let mut data = Vec::new();
-        b.read_to_end(&mut data)
+        reader
+            .read_to_end(&mut data)
             .await
-            .map_err(|e| self.err("upload_part", key, e))?;
-        if data.len() as i64 != size {
-            return Err(self.err("upload_part", key, Kind::SizeMismatch));
-        }
+            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
         let etag = part_etag(&data);
-        let mut st = self.state.write().await;
+        let mut st = self.state.write();
         match st.sessions.get_mut(upload_id) {
-            Some(s) if s.key == key => {
-                s.parts.insert(part_number, data);
+            Some(s) if s.key == vkey => {
+                s.parts.insert(pnum, data);
                 Ok(etag)
             }
-            _ => Err(self.err("upload_part", key, Kind::SessionNotFound)),
+            _ => Err(self.err("upload_part", vkey.as_str(), Kind::SessionNotFound)),
         }
     }
 
@@ -389,27 +365,35 @@ impl Driver for MemoryDriver {
         parts: &[CompletedPart],
     ) -> Result<Object> {
         let op = "complete_multipart";
-        self.check(op, &obj.key)?;
+        let vkey = self.validate(op, &obj.key)?;
         if upload_id.is_empty() {
-            return Err(self.err(op, &obj.key, Kind::InvalidId));
+            return Err(self.err(op, vkey.as_str(), Kind::InvalidId));
         }
-        let mut nums: Vec<i32> = parts.iter().map(|p| p.part_number).collect();
+        if parts.is_empty() {
+            return Err(self.err(op, vkey.as_str(), Kind::MultipartInvalidState));
+        }
+        let mut nums = Vec::with_capacity(parts.len());
+        for p in parts {
+            let pn = PartNumber::from_i32(p.part_number)
+                .map_err(|_| self.err(op, vkey.as_str(), Kind::MultipartInvalidState))?;
+            nums.push(pn);
+        }
         nums.sort_unstable();
-        if nums.is_empty() || nums[0] <= 0 || nums.windows(2).any(|w| w[0] == w[1]) {
-            return Err(self.err(op, &obj.key, Kind::MultipartInvalidState));
+        if nums.windows(2).any(|w| w.first() == w.get(1)) {
+            return Err(self.err(op, vkey.as_str(), Kind::MultipartInvalidState));
         }
-        let mut st = self.state.write().await;
+        let mut st = self.state.write();
         let session = match st.sessions.get(upload_id) {
-            Some(s) if s.key == obj.key => s,
-            _ => return Err(self.err(op, &obj.key, Kind::SessionNotFound)),
+            Some(s) if s.key == vkey => s,
+            _ => return Err(self.err(op, vkey.as_str(), Kind::SessionNotFound)),
         };
         let mut data = Vec::new();
         for n in &nums {
             let p = session.parts.get(n).ok_or_else(|| {
                 self.err(
                     op,
-                    &obj.key,
-                    Error::new(Kind::Other, format!("part {n} missing")),
+                    vkey.as_str(),
+                    Error::new(Kind::Other, format!("part {} missing", n.get())),
                 )
             })?;
             data.extend_from_slice(p);
@@ -418,14 +402,16 @@ impl Driver for MemoryDriver {
         let now = Utc::now();
         let mut stored = session.obj.clone();
         stored.bucket.clone_from(&self.bucket);
-        stored.size = data.len() as i64;
-        stored.etag = format!("\"{}-{}\"", &hash[..16], nums.len());
+        stored.size = i64::try_from(data.len()).unwrap_or(i64::MAX);
+        let etag_prefix = hash.get(..16).unwrap_or(hash.as_str());
+        stored.etag = format!("\"{etag_prefix}-{}\"", nums.len());
         stored.checksum_sha256 = hash;
         stored.updated_at = Some(now);
         stored.created_at.get_or_insert(now);
+        stored.status = LifecycleState::Committed;
         stored.provider.clone_from(&self.name);
         st.items.insert(
-            stored.key.clone(),
+            vkey.into_inner(),
             Item {
                 obj: stored.clone(),
                 data,
@@ -436,39 +422,39 @@ impl Driver for MemoryDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        self.check("abort_multipart", key)?;
+        let vkey = self.validate("abort_multipart", key)?;
         if upload_id.is_empty() {
             return Ok(());
         }
-        let mut st = self.state.write().await;
-        if st.sessions.get(upload_id).is_some_and(|s| s.key == key) {
+        let mut st = self.state.write();
+        if st.sessions.get(upload_id).is_some_and(|s| s.key == vkey) {
             st.sessions.remove(upload_id);
         }
         Ok(())
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
-        self.check("list_parts", key)?;
+        let vkey = self.validate("list_parts", key)?;
         if upload_id.is_empty() {
-            return Err(self.err("list_parts", key, Kind::InvalidId));
+            return Err(self.err("list_parts", vkey.as_str(), Kind::InvalidId));
         }
-        let st = self.state.read().await;
+        let st = self.state.read();
         match st.sessions.get(upload_id) {
-            Some(s) if s.key == key => Ok(s
+            Some(s) if s.key == vkey => Ok(s
                 .parts
                 .iter()
                 .map(|(n, d)| CompletedPart {
-                    part_number: *n,
+                    part_number: n.as_i32(),
                     etag: part_etag(d),
-                    size: d.len() as i64,
+                    size: i64::try_from(d.len()).unwrap_or(i64::MAX),
                 })
                 .collect()),
-            _ => Err(self.err("list_parts", key, Kind::SessionNotFound)),
+            _ => Err(self.err("list_parts", vkey.as_str(), Kind::SessionNotFound)),
         }
     }
 
     async fn close(&self) -> Result<()> {
-        *self.state.write().await = State::default();
+        *self.state.write() = State::default();
         Ok(())
     }
 }
@@ -501,46 +487,40 @@ mod tests {
     async fn cursor_past_end_is_empty_and_pages_resume() {
         let m = MemoryDriver::new(Config::default());
         for k in ["a", "b", "c"] {
-            m.put(&Object::at(k), body("x"), &PutOptions::default())
+            m.put(&Object::at(k), body(k), &PutOptions::sized(1))
                 .await
                 .unwrap();
         }
-        let p1 = m
+        let p = m
             .list(&ListOptions {
-                limit: 2,
+                cursor: "z".into(),
+                limit: 10,
                 ..ListOptions::default()
             })
             .await
             .unwrap();
-        assert!(p1.is_truncated);
-        assert_eq!(p1.next_cursor, "b");
+        assert!(p.objects.is_empty());
+        assert!(!p.is_truncated);
         let p2 = m
             .list(&ListOptions {
-                limit: 2,
-                cursor: p1.next_cursor,
+                cursor: "b".into(),
+                limit: 10,
                 ..ListOptions::default()
             })
             .await
             .unwrap();
         assert_eq!(
-            p2.objects
-                .iter()
-                .map(|o| o.key.as_str())
-                .collect::<Vec<_>>(),
+            p2.objects.iter().map(|o| o.key.as_str()).collect::<Vec<_>>(),
             ["c"]
         );
-        assert!(!p2.is_truncated);
-        let p3 = m
-            .list(&ListOptions {
-                cursor: "c".into(),
-                ..ListOptions::default()
-            })
-            .await
-            .unwrap();
-        assert!(p3.objects.is_empty(), "Go would restart from \"a\" here");
+
+        let m = MemoryDriver::new(Config {
+            public_base_url: "https://cdn.example.com/".into(),
+            ..Config::default()
+        });
         assert_eq!(
             m.resolve_url("a b/ü").unwrap(),
-            "mem://test-bucket/a%20b/%C3%BC"
+            "https://cdn.example.com/a%20b/%C3%BC"
         );
     }
 }

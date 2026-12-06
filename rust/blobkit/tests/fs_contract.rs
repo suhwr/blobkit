@@ -156,6 +156,18 @@ async fn symlink_out_of_root_is_rejected() {
         std::fs::read_dir(outside.path()).unwrap().next().is_none(),
         "nothing written outside the root"
     );
+
+    // Direct file symlink inside root must also be rejected on read (O_NOFOLLOW).
+    let secret = outside.path().join("secret.txt");
+    std::fs::write(&secret, b"top-secret").unwrap();
+    std::os::unix::fs::symlink(&secret, d.path().join("sneaky.txt")).unwrap();
+    let read_err = drv
+        .get("sneaky.txt", &GetOptions::default())
+        .await
+        .unwrap_err();
+    assert_eq!(read_err.kind, Kind::SecurityViolation);
+    let head_err = drv.head("sneaky.txt").await.unwrap_err();
+    assert_eq!(head_err.kind, Kind::SecurityViolation);
 }
 
 fn hex_md5(b: &[u8]) -> String {

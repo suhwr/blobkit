@@ -1,9 +1,4 @@
-//! Exact-size enforcement (`size_reader.go`): `SizeReader` and `ResolvePayload`.
-//!
-//! With an exact size the stream must end exactly there: an early EOF or one extra byte is
-//! `SizeMismatch`. Go's `ResolvePayload` also sniffs `Len()` and peeks one byte to tell empty
-//! from unknown streams; Rust callers state the size in `PutOptions` instead, and an unknown
-//! size is simply read to the end.
+//! Exact-size enforcement (`size_reader.go`) with checked arithmetic and bounded memory helpers.
 
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -12,8 +7,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, ReadBuf};
 
 use crate::error::{Kind, io_kind};
 use crate::object::{Body, PutOptions};
+use crate::types::ExpectedSize;
 
-/// Go `SizeReader`.
+/// Enforces exact byte accounting on an [`AsyncRead`] stream.
+///
+/// When `expected = Some(n)`:
+/// - EOF before `n` bytes immediately fails with `Kind::SizeMismatch`.
+/// - Even 1 surplus byte beyond `n` immediately fails with `Kind::SizeMismatch`.
 pub struct SizeReader<R> {
     inner: R,
     expected: Option<u64>,
@@ -23,7 +23,7 @@ pub struct SizeReader<R> {
 }
 
 impl<R: AsyncRead + Unpin> SizeReader<R> {
-    /// `expected = None` passes everything through (Go `exact = false`).
+    /// Creates a `SizeReader`. `expected = None` passes everything through while counting bytes.
     pub fn new(inner: R, expected: Option<u64>) -> Self {
         Self {
             inner,
@@ -34,7 +34,13 @@ impl<R: AsyncRead + Unpin> SizeReader<R> {
         }
     }
 
-    pub fn total_read(&self) -> u64 {
+    /// Creates a `SizeReader` from a typed [`ExpectedSize`].
+    pub fn with_expected(inner: R, expected: ExpectedSize) -> Self {
+        Self::new(inner, expected.as_option())
+    }
+
+    #[must_use]
+    pub const fn total_read(&self) -> u64 {
         self.read
     }
 }
@@ -49,11 +55,16 @@ impl<R: AsyncRead + Unpin> AsyncRead for SizeReader<R> {
             return Poll::Ready(Err(io_kind(Kind::SizeMismatch)));
         }
         let Some(expected) = self.expected else {
-            return Pin::new(&mut self.inner).poll_read(cx, buf);
+            let before = buf.filled().len();
+            let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+            if let Poll::Ready(Ok(())) = &poll {
+                let delta = buf.filled().len().saturating_sub(before) as u64;
+                self.read = self.read.saturating_add(delta);
+            }
+            return poll;
         };
-        let remaining = expected - self.read;
+        let remaining = expected.saturating_sub(self.read);
         if remaining == 0 {
-            // Probe one byte: there must be nothing more.
             let mut one = [0u8; 1];
             let mut probe = ReadBuf::new(&mut one);
             return match Pin::new(&mut self.inner).poll_read(cx, &mut probe) {
@@ -83,7 +94,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for SizeReader<R> {
                     return Poll::Ready(Err(io_kind(Kind::SizeMismatch)));
                 }
                 buf.put_slice(tmp.filled());
-                this.read += n as u64;
+                this.read = this.read.saturating_add(n as u64);
                 Poll::Ready(Ok(()))
             }
         }
@@ -91,19 +102,50 @@ impl<R: AsyncRead + Unpin> AsyncRead for SizeReader<R> {
 }
 
 /// Go `ResolvePayload`: the exact size to enforce, if any.
+#[must_use]
 pub fn expected_size(o: &PutOptions) -> Option<u64> {
-    if o.explicit_size || o.size > 0 {
-        u64::try_from(o.size).ok()
-    } else {
-        None
-    }
+    ExpectedSize::from_put_options(o)
+        .ok()
+        .and_then(ExpectedSize::as_option)
 }
 
-/// Reads a whole payload with the exact-size rule (memory driver, small objects).
+/// Reads a whole payload enforcing the exact-size rule.
 pub async fn read_payload(body: Body, o: &PutOptions) -> crate::Result<Vec<u8>> {
-    let mut r = SizeReader::new(body, expected_size(o));
+    let expected = ExpectedSize::from_put_options(o)?;
+    let mut r = SizeReader::with_expected(body, expected);
     let mut v = Vec::new();
     r.read_to_end(&mut v).await?;
+    Ok(v)
+}
+
+/// Reads a whole payload enforcing both exact-size accounting and a hard memory cap.
+pub async fn read_payload_bounded(
+    body: Body,
+    o: &PutOptions,
+    max_bytes: u64,
+) -> crate::Result<Vec<u8>> {
+    let expected = ExpectedSize::from_put_options(o)?;
+    if let ExpectedSize::Exact(n) = expected
+        && n > max_bytes
+    {
+        return Err(Kind::MemoryBudgetExceeded.into());
+    }
+    let mut r = SizeReader::with_expected(body, expected);
+    let mut v = Vec::new();
+    let mut chunk = [0u8; 16 * 1024];
+    loop {
+        let n = r.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let next_len = (v.len() as u64).saturating_add(n as u64);
+        if next_len > max_bytes {
+            return Err(Kind::MemoryBudgetExceeded.into());
+        }
+        if let Some(slice) = chunk.get(..n) {
+            v.extend_from_slice(slice);
+        }
+    }
     Ok(v)
 }
 
@@ -142,18 +184,23 @@ mod tests {
             read_payload(body("x"), &o(0, true)).await.unwrap_err().kind,
             Kind::SizeMismatch
         );
-        // Size 0 without explicit_size means unknown.
         assert_eq!(
             read_payload(body("abc"), &o(0, false)).await.unwrap(),
             b"abc"
         );
-        // Size > 0 is exact even without explicit_size (Go: `ExplicitSize || Size > 0`).
         assert_eq!(
             read_payload(body("abc"), &o(2, false))
                 .await
                 .unwrap_err()
                 .kind,
             Kind::SizeMismatch
+        );
+        assert_eq!(
+            read_payload_bounded(body("abcdef"), &o(0, false), 4)
+                .await
+                .unwrap_err()
+                .kind,
+            Kind::MemoryBudgetExceeded
         );
     }
 }

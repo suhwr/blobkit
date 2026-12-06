@@ -5,7 +5,7 @@
 //! `ContextCancellation` is the Rust form of Go's cancelled-context check: a `put` whose future
 //! is dropped mid-stream (timeout) must leave no object behind.
 
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 use std::collections::BTreeMap;
 use std::pin::Pin;
@@ -15,9 +15,9 @@ use std::time::Duration;
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncRead, ReadBuf};
 
-use crate::driver::Driver;
-use crate::error::Kind;
-use crate::object::{Capability, GetOptions, ListOptions, Object, PutOptions, body};
+use blobkit_core::driver::Driver;
+use blobkit_core::error::Kind;
+use blobkit_core::object::{Capability, GetOptions, ListOptions, Object, PutOptions, body};
 
 /// Go `DriverContractOptions`.
 #[derive(Debug, Clone, Copy, Default)]
@@ -44,7 +44,7 @@ fn unique() -> u128 {
         .unwrap_or(0)
 }
 
-fn expect_kind<T: std::fmt::Debug>(r: crate::Result<T>, kinds: &[Kind], what: &str) {
+fn expect_kind<T: std::fmt::Debug>(r: blobkit_core::Result<T>, kinds: &[Kind], what: &str) {
     match r {
         Ok(v) => panic!("{what}: expected {kinds:?}, got Ok({v:?})"),
         Err(e) => assert!(

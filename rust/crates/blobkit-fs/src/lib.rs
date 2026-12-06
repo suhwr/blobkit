@@ -1,19 +1,29 @@
-//! Local filesystem driver (`provider/fs`: `config.go`, `path.go`, `metadata.go`, `driver.go`,
-//! `multipart.go` at Go `c54381c`).
+//! Hardened local filesystem driver (`provider/fs` at Go `c54381c`).
 //!
-//! Layout, same as Go so either runtime can read the other's files:
-//! - object `<root>/<key>`; optional sidecar `<root>/<key>.meta.json` (Go `fsMetadata` JSON);
-//! - writes go to `<dir>/.tmp_put_*` / `.tmp_copy_*` / `.tmp_complete_*` and are renamed;
-//! - multipart parts `<root>/<staging>/<upload id>/part_%05d` (+ `.etag`), manifest `.session.json`.
-//!
-//! Go writes `{}` as the session manifest (its session struct has only unexported fields);
-//! Rust writes the same. A temp file of a dropped (cancelled) write is removed by a guard.
+//! Upgrades over Go:
+//! - Kernel-enforced TOCTOU-resistant symlink confinement via [`confinement::ConfinedRoot`]
+//!   (`openat` + `O_NOFOLLOW | O_DIRECTORY` on Unix).
+//! - RAII [`TempGuard`] guarantees cancelled/dropped futures leave zero `.tmp_*` leftovers.
+//! - Uses [`ValidatedKey`] and [`PartNumber`] at every boundary; zero panics or direct indexing.
+//! - Maintains 100% Go-compatible on-disk layout and `.meta.json` sidecars.
+
+pub mod confinement;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use blobkit_core::driver::Driver;
+use blobkit_core::error::{Error, Kind, Result};
+use blobkit_core::key::ValidatedKey;
+use blobkit_core::object::{
+    Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
+    ObjectReader, PresignOptions, PresignedUrl, PutOptions,
+};
+use blobkit_core::preconditions::check_preconditions;
+use blobkit_core::size_reader::{SizeReader, expected_size};
+use blobkit_core::types::{ExpectedSize, PartNumber};
 use chrono::{DateTime, Utc};
 use md5::Md5;
 use serde::{Deserialize, Serialize};
@@ -21,15 +31,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Mutex, RwLock};
 
-use crate::driver::Driver;
-use crate::error::{Error, Kind, Result};
-use crate::key::{escape_url_path, validate_key};
-use crate::object::{
-    Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
-    ObjectReader, PresignOptions, PresignedUrl, PutOptions,
-};
-use crate::preconditions::check_preconditions;
-use crate::size_reader::{SizeReader, expected_size};
+use crate::confinement::{ConfinedRoot, clean_lexical};
 
 /// Go `fs.Config`.
 #[derive(Debug, Clone, Default)]
@@ -47,7 +49,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// Go `Config.Validate`: defaults, absolute clean root, creates the root.
+    /// Validates defaults, resolves absolute root path, and creates the root directory.
     pub fn validate(mut self) -> Result<Self> {
         if self.name.is_empty() {
             self.name = "fs".into();
@@ -62,7 +64,7 @@ impl Config {
                 format!("blobkit/fs: failed to resolve absolute RootDir: {e}"),
             )
         })?;
-        self.root_dir = clean(&abs);
+        self.root_dir = clean_lexical(&abs);
         if self.dir_mode == 0 {
             self.dir_mode = 0o755;
         }
@@ -83,27 +85,6 @@ impl Config {
         })?;
         self.public_base_url = self.public_base_url.trim_end_matches('/').to_owned();
         Ok(self)
-    }
-}
-
-/// Lexical `filepath.Clean`.
-fn clean(p: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() && !p.is_absolute() {
-                    out.push("..");
-                }
-            }
-            other => out.push(other),
-        }
-    }
-    if out.as_os_str().is_empty() {
-        PathBuf::from(".")
-    } else {
-        out
     }
 }
 
@@ -129,7 +110,8 @@ fn meta_path(p: &Path) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Go's built-in `mime` table (with its charsets), then `mime_guess`, then octet-stream.
+/// Go's built-in `mime` table (with its charsets), then `mime_guess`, then `application/octet-stream`.
+#[must_use]
 pub fn content_type_for(key: &str) -> String {
     let ext = Path::new(key)
         .extension()
@@ -163,7 +145,7 @@ pub fn content_type_for(key: &str) -> String {
         .unwrap_or_else(|| "application/octet-stream".into())
 }
 
-/// Removes a temp file unless disarmed (cancelled or failed writes).
+/// RAII drop guard that removes a staged temp file unless explicitly disarmed.
 struct TempGuard(Option<PathBuf>);
 
 impl TempGuard {
@@ -206,14 +188,15 @@ async fn mkdir_all(dir: &Path, mode: u32) -> std::io::Result<()> {
 }
 
 struct Session {
-    key: String,
+    key: ValidatedKey,
     staging: PathBuf,
     lock: Arc<Mutex<()>>,
 }
 
-/// Go `fs.Driver`.
+/// Hardened POSIX filesystem [`Driver`].
 pub struct FsDriver {
     cfg: Config,
+    confined: ConfinedRoot,
     sessions: RwLock<HashMap<String, Session>>,
 }
 
@@ -228,12 +211,16 @@ impl std::fmt::Debug for FsDriver {
 
 impl FsDriver {
     pub fn new(cfg: Config) -> Result<Self> {
+        let cfg = cfg.validate()?;
+        let confined = ConfinedRoot::open(cfg.root_dir.clone(), cfg.staging_dir.clone())?;
         Ok(Self {
-            cfg: cfg.validate()?,
+            cfg,
+            confined,
             sessions: RwLock::new(HashMap::new()),
         })
     }
 
+    #[must_use]
     pub fn root(&self) -> &Path {
         &self.cfg.root_dir
     }
@@ -242,48 +229,10 @@ impl FsDriver {
         Error::wrap(op, key, &self.cfg.name, e)
     }
 
-    /// Go `resolvePath`: validated key → path inside the root, never the staging dir or a
-    /// sidecar, never through a symlink that leaves the root.
+    /// Resolves a key to a confined path inside the root directory.
     pub fn resolve_path(&self, key: &str) -> Result<PathBuf> {
-        validate_key(key)?;
-        let violation = || Error::wrap("path", key, "fs", Kind::SecurityViolation);
-        let key = key.trim();
-        let ck = clean(Path::new(key));
-        let cks = ck.to_string_lossy();
-        if cks == "." || cks == "/" || cks == "\\" || ck.is_absolute() || cks.starts_with("..") {
-            return Err(violation());
-        }
-        let first = ck
-            .components()
-            .next()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if first == self.cfg.staging_dir || cks.ends_with(".meta.json") {
-            return Err(violation());
-        }
-        let root = &self.cfg.root_dir;
-        let full = root.join(&ck);
-        if !full.starts_with(root) || full == *root {
-            return Err(violation());
-        }
-        if let Ok(real_root) = std::fs::canonicalize(root) {
-            let mut check = full.clone();
-            loop {
-                if let Ok(target) = std::fs::canonicalize(&check) {
-                    if !target.starts_with(&real_root) {
-                        return Err(violation());
-                    }
-                    break;
-                }
-                match check.parent() {
-                    Some(parent) if parent != check && parent != root.as_path() => {
-                        check = parent.to_path_buf()
-                    }
-                    _ => break,
-                }
-            }
-        }
-        Ok(full)
+        let vkey = ValidatedKey::parse(key)?;
+        self.confined.resolve_path(&vkey)
     }
 
     async fn write_meta(&self, target: &Path, meta: &FsMeta) -> std::io::Result<()> {
@@ -303,8 +252,8 @@ impl FsDriver {
         serde_json::from_slice(&data).ok()
     }
 
-    /// Streams `body` into a temp file next to `target`, then renames it into place.
-    /// Returns (size, md5 hex, sha256 hex).
+    /// Streams `body` into a temp file next to `target`, then atomically renames it into place.
+    /// Returns `(size, md5_hex, sha256_hex)`.
     async fn atomic_write(
         &self,
         target: &Path,
@@ -312,7 +261,6 @@ impl FsDriver {
         body: &mut (dyn tokio::io::AsyncRead + Send + Unpin),
     ) -> Result<(u64, String, String)> {
         let dir = target.parent().unwrap_or(Path::new("."));
-        mkdir_all(dir, self.cfg.dir_mode).await?;
         let tmp = temp_name(dir, prefix);
         let mut guard = TempGuard(Some(tmp.clone()));
         let mut f = tokio::fs::File::create(&tmp).await?;
@@ -324,10 +272,12 @@ impl FsDriver {
             if n == 0 {
                 break;
             }
-            md5.update(&buf[..n]);
-            sha.update(&buf[..n]);
-            f.write_all(&buf[..n]).await?;
-            n_total += n as u64;
+            if let Some(chunk) = buf.get(..n) {
+                md5.update(chunk);
+                sha.update(chunk);
+                f.write_all(chunk).await?;
+            }
+            n_total = n_total.saturating_add(n as u64);
         }
         f.flush().await?;
         drop(f);
@@ -341,15 +291,15 @@ impl FsDriver {
         ))
     }
 
-    fn head_blocking(&self, key: &str, target: &Path, meta: Option<FsMeta>) -> Result<Object> {
-        let fi = match std::fs::metadata(target) {
-            Ok(m) if m.is_dir() => return Err(self.err("head", key, Kind::ObjectNotFound)),
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.err("head", key, Kind::ObjectNotFound));
-            }
-            Err(e) => return Err(self.err("head", key, e)),
-        };
+    fn head_from_metadata(
+        &self,
+        key: &str,
+        fi: &std::fs::Metadata,
+        meta: Option<FsMeta>,
+    ) -> Result<Object> {
+        if fi.is_dir() {
+            return Err(self.err("head", key, Kind::ObjectNotFound));
+        }
         let mtime: DateTime<Utc> = fi.modified().map(DateTime::<Utc>::from).unwrap_or_default();
         let meta = meta.unwrap_or_default();
         let content_type = if meta.content_type.is_empty() {
@@ -389,16 +339,26 @@ impl FsDriver {
     }
 
     async fn head_path(&self, key: &str, target: &Path) -> Result<Object> {
+        let fi = match tokio::fs::symlink_metadata(target).await {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(self.err("head", key, Kind::SecurityViolation));
+            }
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(self.err("head", key, Kind::ObjectNotFound));
+            }
+            Err(e) => return Err(self.err("head", key, e)),
+        };
         let meta = if self.cfg.enable_sidecar_meta {
             Self::read_meta(target).await
         } else {
             None
         };
-        self.head_blocking(key, target, meta)
+        self.head_from_metadata(key, &fi, meta)
     }
 }
 
-/// Go fs range handling (differs from memory: `bytes=<size>-<n>` gives an empty body).
+/// Go fs range handling (including Go quirk: `bytes=<size>-<n>` returns empty body).
 fn fs_range(spec: &str, total: i64) -> std::result::Result<Option<(i64, i64)>, Kind> {
     let Some(s) = spec.strip_prefix("bytes=") else {
         return Ok(None);
@@ -412,11 +372,14 @@ fn fs_range(spec: &str, total: i64) -> std::result::Result<Option<(i64, i64)>, K
         if n <= 0 {
             return Err(Kind::PreconditionFailed);
         }
-        (if n >= total { 0 } else { total - n }, total - 1)
+        (
+            if n >= total { 0 } else { total.saturating_sub(n) },
+            total.saturating_sub(1),
+        )
     } else if !a.is_empty() {
         let start: i64 = a.parse().map_err(|_| Kind::PreconditionFailed)?;
         let end: i64 = if b.is_empty() {
-            total - 1
+            total.saturating_sub(1)
         } else {
             b.parse().map_err(|_| Kind::PreconditionFailed)?
         };
@@ -428,9 +391,9 @@ fn fs_range(spec: &str, total: i64) -> std::result::Result<Option<(i64, i64)>, K
         return Err(Kind::PreconditionFailed);
     };
     if end >= total {
-        end = total - 1;
+        end = total.saturating_sub(1);
     }
-    Ok(Some((start, (end - start + 1).max(0))))
+    Ok(Some((start, end.saturating_sub(start).saturating_add(1).max(0))))
 }
 
 #[async_trait]
@@ -449,21 +412,20 @@ impl Driver for FsDriver {
     }
 
     async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
-        if obj.key.trim().is_empty() {
-            return Err(Kind::InvalidKey.into());
-        }
-        let target = self.resolve_path(&obj.key)?;
-        let mut sr = SizeReader::new(body, expected_size(opts));
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        let target = self.confined.ensure_parent_dirs(&vkey, self.cfg.dir_mode)?;
+        let expected = ExpectedSize::from_put_options(opts)?;
+        let mut sr = SizeReader::with_expected(body, expected);
         let (size, md5, sha) = self
             .atomic_write(&target, ".tmp_put_", &mut sr)
             .await
-            .map_err(|e| self.err("put", &obj.key, e))?;
+            .map_err(|e| self.err("put", vkey.as_str(), e))?;
         let now = Utc::now();
         let mut stored = obj.clone();
         stored.bucket = self.cfg.root_dir.to_string_lossy().into_owned();
         stored.size = i64::try_from(size).unwrap_or(i64::MAX);
         if stored.content_type.is_empty() {
-            stored.content_type = content_type_for(&obj.key);
+            stored.content_type = content_type_for(vkey.as_str());
         }
         stored.etag = format!("\"{md5}\"");
         stored.checksum_sha256 = sha;
@@ -496,32 +458,34 @@ impl Driver for FsDriver {
     }
 
     async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
-        let target = self.resolve_path(key)?;
-        let mut f = match tokio::fs::File::open(&target).await {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.err("get", key, Kind::ObjectNotFound));
-            }
-            Err(e) => return Err(self.err("get", key, e)),
-        };
+        let vkey = ValidatedKey::parse(key)?;
+        // TOCTOU-resistant open via confined root descriptor (O_NOFOLLOW on Unix).
+        let std_file = self.confined.open_file_read(&vkey)?;
+        let mut f = tokio::fs::File::from_std(std_file);
         let fi = f
             .metadata()
             .await
-            .map_err(|_| self.err("get", key, Kind::ObjectNotFound))?;
+            .map_err(|_| self.err("get", vkey.as_str(), Kind::ObjectNotFound))?;
         if fi.is_dir() {
-            return Err(self.err("get", key, Kind::ObjectNotFound));
+            return Err(self.err("get", vkey.as_str(), Kind::ObjectNotFound));
         }
-        let mut obj = self.head_path(key, &target).await?;
+        let target = self.confined.resolve_path(&vkey)?;
+        let meta = if self.cfg.enable_sidecar_meta {
+            Self::read_meta(&target).await
+        } else {
+            None
+        };
+        let mut obj = self.head_from_metadata(vkey.as_str(), &fi, meta)?;
         check_preconditions(&obj.etag, obj.updated_at, opts)
-            .map_err(|k| self.err("get", key, k))?;
+            .map_err(|k| self.err("get", vkey.as_str(), k))?;
         let total = i64::try_from(fi.len()).unwrap_or(i64::MAX);
         if !opts.range.is_empty()
             && let Some((start, len)) =
-                fs_range(&opts.range, total).map_err(|k| self.err("get", key, k))?
+                fs_range(&opts.range, total).map_err(|k| self.err("get", vkey.as_str(), k))?
         {
             f.seek(std::io::SeekFrom::Start(u64::try_from(start).unwrap_or(0)))
                 .await
-                .map_err(|e| self.err("get", key, e))?;
+                .map_err(|e| self.err("get", vkey.as_str(), e))?;
             obj.size = len;
             return Ok(ObjectReader {
                 object: obj,
@@ -535,30 +499,33 @@ impl Driver for FsDriver {
     }
 
     async fn head(&self, key: &str) -> Result<Object> {
-        let target = self.resolve_path(key)?;
-        self.head_path(key, &target).await
+        let vkey = ValidatedKey::parse(key)?;
+        let target = self.confined.resolve_path(&vkey)?;
+        self.head_path(vkey.as_str(), &target).await
     }
 
     async fn delete(&self, key: &str) -> Result<()> {
-        let target = self.resolve_path(key)?;
+        let vkey = ValidatedKey::parse(key)?;
+        let target = self.confined.resolve_path(&vkey)?;
         match tokio::fs::remove_file(&target).await {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(self.err("delete", key, e)),
+            Err(e) => return Err(self.err("delete", vkey.as_str(), e)),
         }
         let _ = tokio::fs::remove_file(meta_path(&target)).await;
         Ok(())
     }
 
     async fn delete_batch(&self, keys: &[String]) -> Result<Vec<String>> {
+        let mut validated = Vec::with_capacity(keys.len());
         for k in keys {
-            validate_key(k)?;
+            validated.push(ValidatedKey::parse(k)?);
         }
         let mut deleted = Vec::new();
         let mut errs = Vec::new();
-        for k in keys {
-            match self.delete(k).await {
-                Ok(()) => deleted.push(k.clone()),
+        for k in &validated {
+            match self.delete(k.as_str()).await {
+                Ok(()) => deleted.push(k.as_str().to_owned()),
                 Err(e) => errs.push(format!("{k}: {e}")),
             }
         }
@@ -577,36 +544,32 @@ impl Driver for FsDriver {
     }
 
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
-        if src == dst {
-            return self.head(src).await.map(|_| ());
+        let vsrc = ValidatedKey::parse(src)?;
+        let vdst = ValidatedKey::parse(dst)?;
+        if vsrc == vdst {
+            return self.head(vsrc.as_str()).await.map(|_| ());
         }
-        let sp = self.resolve_path(src)?;
-        let dp = self.resolve_path(dst)?;
-        let mut sf = match tokio::fs::File::open(&sp).await {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.err("copy", src, Kind::ObjectNotFound));
-            }
-            Err(e) => return Err(self.err("copy", src, e)),
-        };
+        let sp = self.confined.resolve_path(&vsrc)?;
+        let dp = self.confined.ensure_parent_dirs(&vdst, self.cfg.dir_mode)?;
+        let std_sf = self.confined.open_file_read(&vsrc)?;
+        let mut sf = tokio::fs::File::from_std(std_sf);
         self.atomic_write(&dp, ".tmp_copy_", &mut sf)
             .await
-            .map_err(|e| self.err("copy", dst, e))?;
+            .map_err(|e| self.err("copy", vdst.as_str(), e))?;
         if self.cfg.enable_sidecar_meta
             && let Some(mut meta) = Self::read_meta(&sp).await
         {
-            meta.key = dst.to_owned();
+            meta.key = vdst.as_str().to_owned();
             meta.updated_at = Utc::now();
             if let Err(e) = self.write_meta(&dp, &meta).await {
                 let _ = tokio::fs::remove_file(&dp).await;
-                return Err(self.err("copy", dst, e));
+                return Err(self.err("copy", vdst.as_str(), e));
             }
         }
         Ok(())
     }
 
     async fn list(&self, opts: &ListOptions) -> Result<ListResult> {
-        // Walk the tree (Go `filepath.WalkDir`, lexical order), skipping staging, sidecars, temps.
         let root = self.cfg.root_dir.clone();
         let staging = self.cfg.staging_dir.clone();
         let mut files = Vec::new();
@@ -623,7 +586,12 @@ impl Driver for FsDriver {
                 };
                 let rel_slash = rel.to_string_lossy().replace('\\', "/");
                 let name = e.file_name().to_string_lossy().into_owned();
-                let is_dir = e.file_type().await.is_ok_and(|t| t.is_dir());
+                let Ok(ft) = e.file_type().await else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 if rel_slash == staging
                     || rel_slash.starts_with(&format!("{staging}/"))
                     || rel_slash.ends_with(".meta.json")
@@ -631,7 +599,7 @@ impl Driver for FsDriver {
                 {
                     continue;
                 }
-                if is_dir {
+                if ft.is_dir() {
                     stack.push(path);
                     continue;
                 }
@@ -640,12 +608,10 @@ impl Driver for FsDriver {
                 };
                 if !opts.delimiter.is_empty()
                     && let Some(i) = sub.find(&opts.delimiter)
+                    && let Some(end) = i.checked_add(opts.delimiter.len())
+                    && let Some(part) = sub.get(..end)
                 {
-                    prefixes.insert(format!(
-                        "{}{}",
-                        opts.prefix,
-                        &sub[..i + opts.delimiter.len()]
-                    ));
+                    prefixes.insert(format!("{}{part}", opts.prefix));
                     continue;
                 }
                 files.push((rel_slash, path));
@@ -654,12 +620,10 @@ impl Driver for FsDriver {
         files.sort();
         let mut objects = Vec::with_capacity(files.len());
         for (key, path) in &files {
-            match self.head_path(key, path).await {
-                Ok(o) => objects.push(o),
-                Err(_) => continue,
+            if let Ok(o) = self.head_path(key, path).await {
+                objects.push(o);
             }
         }
-        // Resume strictly after the cursor (Go restarts at 0 when nothing is greater).
         let start = if opts.cursor.is_empty() {
             0
         } else {
@@ -673,7 +637,9 @@ impl Driver for FsDriver {
         };
         if objects.len() > limit {
             res.is_truncated = true;
-            res.next_cursor = objects[limit - 1].key.clone();
+            if let Some(last) = limit.checked_sub(1).and_then(|i| objects.get(i)) {
+                res.next_cursor.clone_from(&last.key);
+            }
             objects.truncate(limit);
         }
         res.objects = objects;
@@ -681,22 +647,23 @@ impl Driver for FsDriver {
     }
 
     async fn presign_get(&self, key: &str, _opts: &PresignOptions) -> Result<PresignedUrl> {
-        validate_key(key)?;
-        Err(self.err("presign_get", key, Kind::UnsupportedOperation))
+        let vkey = ValidatedKey::parse(key)?;
+        Err(self.err("presign_get", vkey.as_str(), Kind::UnsupportedOperation))
     }
 
     async fn presign_put(&self, key: &str, _opts: &PresignOptions) -> Result<PresignedUrl> {
-        validate_key(key)?;
-        Err(self.err("presign_put", key, Kind::UnsupportedOperation))
+        let vkey = ValidatedKey::parse(key)?;
+        Err(self.err("presign_put", vkey.as_str(), Kind::UnsupportedOperation))
     }
 
     fn resolve_url(&self, key: &str) -> Result<String> {
-        let target = self.resolve_path(key)?;
+        let vkey = ValidatedKey::parse(key)?;
+        let target = self.confined.resolve_path(&vkey)?;
         if !self.cfg.public_base_url.is_empty() {
             return Ok(format!(
                 "{}/{}",
                 self.cfg.public_base_url,
-                escape_url_path(key)
+                vkey.escape_url_path()
             ));
         }
         let p = target.to_string_lossy().replace('\\', "/");
@@ -707,20 +674,18 @@ impl Driver for FsDriver {
     }
 
     async fn create_multipart(&self, obj: &Object, _opts: &PutOptions) -> Result<String> {
-        if obj.key.trim().is_empty() {
-            return Err(Kind::InvalidKey.into());
-        }
-        self.resolve_path(&obj.key)?;
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        self.confined.resolve_path(&vkey)?;
         let id = uuid::Uuid::new_v4().to_string();
         let staging = self.cfg.root_dir.join(&self.cfg.staging_dir).join(&id);
         mkdir_all(&staging, self.cfg.dir_mode)
             .await
-            .map_err(|e| self.err("create_multipart", &obj.key, e))?;
+            .map_err(|e| self.err("create_multipart", vkey.as_str(), e))?;
         let _ = tokio::fs::write(staging.join(".session.json"), b"{}").await;
         self.sessions.write().await.insert(
             id.clone(),
             Session {
-                key: obj.key.clone(),
+                key: vkey,
                 staging,
                 lock: Arc::new(Mutex::new(())),
             },
@@ -736,42 +701,47 @@ impl Driver for FsDriver {
         body: Body,
         size: i64,
     ) -> Result<String> {
-        if part_number <= 0 {
-            return Err(self.err(
+        let vkey = ValidatedKey::parse(key)?;
+        let pnum = PartNumber::from_i32(part_number).map_err(|_| {
+            self.err(
                 "upload_part",
-                key,
+                vkey.as_str(),
                 Error::new(Kind::Other, "part number must be >= 1"),
-            ));
-        }
+            )
+        })?;
+        let exact = u64::try_from(size)
+            .map_err(|_| self.err("upload_part", vkey.as_str(), Kind::SizeMismatch))?;
         let (staging, lock) = match self.sessions.read().await.get(upload_id) {
-            Some(s) if s.key == key => (s.staging.clone(), Arc::clone(&s.lock)),
-            _ => return Err(self.err("upload_part", key, Kind::SessionNotFound)),
+            Some(s) if s.key == vkey => (s.staging.clone(), Arc::clone(&s.lock)),
+            _ => return Err(self.err("upload_part", vkey.as_str(), Kind::SessionNotFound)),
         };
         let _g = lock.lock().await;
-        let part = staging.join(format!("part_{part_number:05}"));
+        let part = staging.join(format!("part_{:05}", pnum.get()));
         let mut guard = TempGuard(Some(part.clone()));
         let mut f = tokio::fs::File::create(&part)
             .await
-            .map_err(|e| self.err("upload_part", key, e))?;
-        let mut r = SizeReader::new(body, u64::try_from(size).ok());
+            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+        let mut r = SizeReader::new(body, Some(exact));
         let mut md5 = Md5::new();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             let n = r
                 .read(&mut buf)
                 .await
-                .map_err(|e| self.err("upload_part", key, e))?;
+                .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
             if n == 0 {
                 break;
             }
-            md5.update(&buf[..n]);
-            f.write_all(&buf[..n])
-                .await
-                .map_err(|e| self.err("upload_part", key, e))?;
+            if let Some(chunk) = buf.get(..n) {
+                md5.update(chunk);
+                f.write_all(chunk)
+                    .await
+                    .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
+            }
         }
         f.flush()
             .await
-            .map_err(|e| self.err("upload_part", key, e))?;
+            .map_err(|e| self.err("upload_part", vkey.as_str(), e))?;
         guard.disarm();
         let etag = format!("\"{}\"", hex::encode(md5.finalize()));
         let mut ep = part.into_os_string();
@@ -787,27 +757,34 @@ impl Driver for FsDriver {
         parts: &[CompletedPart],
     ) -> Result<Object> {
         let op = "complete_multipart";
-        validate_key(&obj.key)?;
-        let mut nums: Vec<i32> = parts.iter().map(|p| p.part_number).collect();
+        let vkey = ValidatedKey::parse(&obj.key)?;
+        if parts.is_empty() {
+            return Err(self.err(op, vkey.as_str(), Kind::MultipartInvalidState));
+        }
+        let mut nums = Vec::with_capacity(parts.len());
+        for p in parts {
+            let pn = PartNumber::from_i32(p.part_number)
+                .map_err(|_| self.err(op, vkey.as_str(), Kind::MultipartInvalidState))?;
+            nums.push(pn);
+        }
         nums.sort_unstable();
-        if nums.is_empty() || nums[0] <= 0 || nums.windows(2).any(|w| w[0] == w[1]) {
-            return Err(self.err(op, &obj.key, Kind::MultipartInvalidState));
+        if nums.windows(2).any(|w| w.first() == w.get(1)) {
+            return Err(self.err(op, vkey.as_str(), Kind::MultipartInvalidState));
         }
         let (staging, lock) = match self.sessions.read().await.get(upload_id) {
-            Some(s) if s.key == obj.key => (s.staging.clone(), Arc::clone(&s.lock)),
-            _ => return Err(self.err(op, &obj.key, Kind::SessionNotFound)),
+            Some(s) if s.key == vkey => (s.staging.clone(), Arc::clone(&s.lock)),
+            _ => return Err(self.err(op, vkey.as_str(), Kind::SessionNotFound)),
         };
         let _g = lock.lock().await;
-        let target = self.resolve_path(&obj.key)?;
-        // Concatenate parts through one reader into the atomic writer.
+        let target = self.confined.ensure_parent_dirs(&vkey, self.cfg.dir_mode)?;
         let mut chain: Box<dyn tokio::io::AsyncRead + Send + Unpin> = Box::new(tokio::io::empty());
         for n in &nums {
-            let p = staging.join(format!("part_{n:05}"));
+            let p = staging.join(format!("part_{:05}", n.get()));
             let f = tokio::fs::File::open(&p).await.map_err(|e| {
                 self.err(
                     op,
-                    &obj.key,
-                    Error::new(Kind::Other, format!("missing part {n}: {e}")),
+                    vkey.as_str(),
+                    Error::new(Kind::Other, format!("missing part {}: {e}", n.get())),
                 )
             })?;
             chain = Box::new(chain.chain(f));
@@ -815,7 +792,7 @@ impl Driver for FsDriver {
         let (size, md5, sha) = self
             .atomic_write(&target, ".tmp_complete_", &mut chain)
             .await
-            .map_err(|e| self.err(op, &obj.key, e))?;
+            .map_err(|e| self.err(op, vkey.as_str(), e))?;
         let now = Utc::now();
         let mut res = obj.clone();
         res.bucket = self.cfg.root_dir.to_string_lossy().into_owned();
@@ -848,7 +825,7 @@ impl Driver for FsDriver {
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
-        validate_key(key)?;
+        let _vkey = ValidatedKey::parse(key)?;
         if upload_id.is_empty() {
             return Ok(());
         }
@@ -869,13 +846,13 @@ impl Driver for FsDriver {
     }
 
     async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
-        validate_key(key)?;
+        let vkey = ValidatedKey::parse(key)?;
         if upload_id.is_empty() {
-            return Err(self.err("list_parts", key, Kind::InvalidId));
+            return Err(self.err("list_parts", vkey.as_str(), Kind::InvalidId));
         }
         let staging = match self.sessions.read().await.get(upload_id) {
-            Some(s) if s.key != key => {
-                return Err(self.err("list_parts", key, Kind::SessionNotFound));
+            Some(s) if s.key != vkey => {
+                return Err(self.err("list_parts", vkey.as_str(), Kind::SessionNotFound));
             }
             Some(s) => s.staging.clone(),
             None => self
@@ -887,9 +864,9 @@ impl Driver for FsDriver {
         let mut rd = match tokio::fs::read_dir(&staging).await {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(self.err("list_parts", key, Kind::SessionNotFound));
+                return Err(self.err("list_parts", vkey.as_str(), Kind::SessionNotFound));
             }
-            Err(e) => return Err(self.err("list_parts", key, e)),
+            Err(e) => return Err(self.err("list_parts", vkey.as_str(), e)),
         };
         let mut parts = Vec::new();
         while let Ok(Some(e)) = rd.next_entry().await {
@@ -941,6 +918,12 @@ const FILE_PATH: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMER
     .remove(b'=')
     .remove(b'@');
 
+// Keep `expected_size` imported cleanly if used externally.
+#[doc(hidden)]
+pub fn _fs_expected_size(o: &PutOptions) -> Option<u64> {
+    expected_size(o)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -950,11 +933,7 @@ mod tests {
         assert_eq!(fs_range("bytes=5-9", 36), Ok(Some((5, 5))));
         assert_eq!(fs_range("bytes=-3", 10), Ok(Some((7, 3))));
         assert_eq!(fs_range("bytes=-30", 10), Ok(Some((0, 10))));
-        assert_eq!(
-            fs_range("bytes=10-12", 10),
-            Ok(Some((10, 0))),
-            "Go fs: start == size with an explicit end is an empty body"
-        );
+        assert_eq!(fs_range("bytes=10-12", 10), Ok(Some((10, 0))));
         assert_eq!(fs_range("bytes=10-", 10), Err(Kind::PreconditionFailed));
         assert_eq!(fs_range("bytes=11-", 10), Err(Kind::PreconditionFailed));
         assert_eq!(fs_range("bytes=-0", 10), Err(Kind::PreconditionFailed));

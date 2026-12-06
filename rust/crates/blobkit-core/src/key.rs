@@ -1,10 +1,14 @@
-//! Key validation and URL escaping (`key.go`, `url.go:EscapeURLPath`).
+//! Key validation, [`ValidatedKey`] newtype, and URL escaping (`key.go`, `url.go:EscapeURLPath`).
+
+use std::fmt;
+use std::ops::Deref;
 
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode, utf8_percent_encode};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::error::Kind;
+use crate::error::{Error, Kind, Result};
 
-/// `MaxKeyLength`.
+/// Maximum allowed key length in bytes (`MaxKeyLength`).
 pub const MAX_KEY_LENGTH: usize = 1024;
 
 const BIDI: &[char] = &[
@@ -18,7 +22,7 @@ fn has_control(s: &[u8]) -> bool {
     s.iter().any(|b| *b < 0x20 || *b == 0x7f)
 }
 
-fn check_segments(k: &str) -> Result<(), Kind> {
+fn check_segments(k: &str) -> std::result::Result<(), Kind> {
     let normalized = k.replace('\\', "/");
     if normalized
         .split('/')
@@ -30,26 +34,29 @@ fn check_segments(k: &str) -> Result<(), Kind> {
 }
 
 /// Go `url.PathUnescape`: fails on `%` not followed by two hex digits. Works on bytes, like Go
-/// (the result need not be UTF-8).
-fn path_unescape(s: &[u8]) -> Result<Vec<u8>, Kind> {
+/// (the result need not be UTF-8). Zero direct indexing.
+fn path_unescape(s: &[u8]) -> std::result::Result<Vec<u8>, Kind> {
     let mut i = 0;
-    while i < s.len() {
-        if s[i] == b'%' {
-            if !s.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
-                || !s.get(i + 2).is_some_and(u8::is_ascii_hexdigit)
+    while let Some(&b) = s.get(i) {
+        if b == b'%' {
+            let next1 = i.checked_add(1).and_then(|idx| s.get(idx));
+            let next2 = i.checked_add(2).and_then(|idx| s.get(idx));
+            if !next1.is_some_and(u8::is_ascii_hexdigit)
+                || !next2.is_some_and(u8::is_ascii_hexdigit)
             {
                 return Err(Kind::SecurityViolation);
             }
-            i += 3;
+            i = i.saturating_add(3);
         } else {
-            i += 1;
+            i = i.saturating_add(1);
         }
     }
     Ok(percent_decode(s).collect())
 }
 
-/// Go `ValidateKey`.
-pub fn validate_key(key: &str) -> Result<(), Kind> {
+/// Validates a raw storage key against all BlobKit traversal, control character, bidi override,
+/// lookalike punctuation, and 3-layer recursive percent-encoding defenses (Go `ValidateKey`).
+pub fn validate_key(key: &str) -> std::result::Result<(), Kind> {
     if key.trim().is_empty() || key.len() > MAX_KEY_LENGTH {
         return Err(Kind::InvalidKey);
     }
@@ -84,6 +91,87 @@ pub fn validate_key(key: &str) -> Result<(), Kind> {
     Ok(())
 }
 
+/// A storage key guaranteed at the type level to have passed [`validate_key`].
+///
+/// Internal drivers and path confinement helpers accept `&ValidatedKey` so an unvalidated
+/// raw string cannot slip past security boundaries.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(transparent)]
+pub struct ValidatedKey(String);
+
+impl ValidatedKey {
+    /// Parses and validates a raw storage key.
+    pub fn parse(raw: impl Into<String>) -> Result<Self> {
+        let s = raw.into();
+        validate_key(&s).map_err(Error::from)?;
+        Ok(Self(s))
+    }
+
+    /// Returns the underlying validated key string slice.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Consumes the wrapper and returns the inner `String`.
+    #[must_use]
+    pub fn into_inner(self) -> String {
+        self.0
+    }
+
+    /// Returns the URL-escaped path representation of this key.
+    #[must_use]
+    pub fn escape_url_path(&self) -> String {
+        escape_url_path(&self.0)
+    }
+}
+
+impl Deref for ValidatedKey {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsRef<str> for ValidatedKey {
+    fn as_ref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for ValidatedKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl TryFrom<String> for ValidatedKey {
+    type Error = Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+impl TryFrom<&str> for ValidatedKey {
+    type Error = Error;
+
+    fn try_from(value: &str) -> Result<Self> {
+        Self::parse(value)
+    }
+}
+
+impl<'de> Deserialize<'de> for ValidatedKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(raw).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Characters Go `url.PathEscape` leaves alone: unreserved plus `$&+,:;=@` (and not `/`).
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -100,6 +188,7 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'@');
 
 /// Go `EscapeURLPath`: escape each segment, keep `/`.
+#[must_use]
 pub fn escape_url_path(key: &str) -> String {
     let clean = key.trim_start_matches('/');
     clean
@@ -125,6 +214,7 @@ mod tests {
             "%ff",
         ] {
             assert_eq!(validate_key(ok), Ok(()), "{ok}");
+            assert!(ValidatedKey::parse(ok).is_ok());
         }
         assert_eq!(validate_key(""), Err(Kind::InvalidKey));
         assert_eq!(validate_key("   "), Err(Kind::InvalidKey));
@@ -145,6 +235,7 @@ mod tests {
             "a/%00",
         ] {
             assert_eq!(validate_key(bad), Err(Kind::SecurityViolation), "{bad:?}");
+            assert!(ValidatedKey::parse(bad).is_err());
         }
     }
 
@@ -155,5 +246,13 @@ mod tests {
             "a%20b/c+d/%C3%A9%3F.txt"
         );
         assert_eq!(escape_url_path(""), "");
+    }
+
+    #[test]
+    fn serde_rejects_invalid_key() {
+        let ok: ValidatedKey = serde_json::from_str("\"a/b.txt\"").unwrap();
+        assert_eq!(ok.as_str(), "a/b.txt");
+        let err = serde_json::from_str::<ValidatedKey>("\"../evil\"");
+        assert!(err.is_err());
     }
 }
