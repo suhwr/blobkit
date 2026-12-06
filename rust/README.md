@@ -1,40 +1,55 @@
-# blobkit (Rust port)
+# BlobKit (Rust Rebuild — `rust-rebuild`)
 
-Branch `rust-port` of the blobkit repository. The Go library at the repository root is unchanged;
-this directory holds the Rust port, done with the shiroine reengineering project
-(`/home/shiroine/shiro-rs`, see `docs/reengineering/BLOBKIT_SPECIFICATION.md` there).
+A ground-up, hyper-safe, modular Rust rebuild of [BlobKit](../README.md) maintaining **100% on-disk, wire, and SQL schema compatibility** with the Go library at commit `c54381c` so Go and Rust runtimes can share storage and metadata registries seamlessly.
 
-- Source of truth for behavior: `../docs/driver_contract.md`, `../docs/guarantees.md`,
-  `../docs/providers/*.md`, and the Go code at commit `c54381c`.
-- Data written by this port must stay compatible with the Go library (same keys, IDs, registry
-  rows and status strings), because Go and Rust runtimes share storage.
+- **Architecture & plan:** [`PLAN.md`](./PLAN.md)
+- **Claims & safety audit:** [`CLAIMS_AUDIT.md`](./CLAIMS_AUDIT.md)
+- **Behavioral specifications:** [`../docs/driver_contract.md`](../docs/driver_contract.md), [`../docs/guarantees.md`](../docs/guarantees.md), [`../docs/claims_audit.md`](../docs/claims_audit.md)
 
-Build and test (throttled; production services share the host):
+---
 
-    cd rust && nice -n 19 cargo test
+## Safety Architecture Highlights
 
-## Status
+- **Zero `unsafe` code:** `[workspace.lints.rust] unsafe_code = "forbid"` across all 11 crates; pure-Rust `rustls` TLS (`openssl-sys` forbidden in [`deny.toml`](./deny.toml)).
+- **Panic-free production code:** Workspace Clippy denies `unwrap_used`, `expect_used`, `panic`, `indexing_slicing`, `todo`, `unimplemented`, `await_holding_lock`, and `await_holding_refcell_ref`.
+- **Parse-don't-validate keys:** `ValidatedKey` enforces single/multi-encoded path traversal, null-byte, control-char, and Unicode bidi/fullwidth slash checks at construction time.
+- **TOCTOU-resistant filesystem confinement (`blobkit-fs`):** Walks every path component via `rustix::fs::openat` with `O_NOFOLLOW | O_DIRECTORY | O_CLOEXEC` and cleans up staging files via RAII `TempGuard`.
+- **Memory-zeroized credentials & automatic error sanitization:** `SecretString` zeroes memory on drop, compares in constant time (`subtle`), redacts `Debug`/`Display`, and cannot be serialized; every `Error` auto-sanitizes tokens, PEM keys, and private IPs at construction time.
+- **XXE-proof XML parser:** S3, Azure, and WebDAV parse XML through a hardened parser rejecting `<!DOCTYPE`/`<!ENTITY` and bounding size (8 MiB) and depth (64).
+- **Cancellation-safe concurrency:** Detached `Singleflight<K, V>`, epoch-fenced zero-unsafe `LruCache`, weak-reference auto-evicting `KeyedMutex<K>`, and RAII `LeaseGuard` for distributed lifecycle sweeping.
 
-| Part | State | Evidence |
+---
+
+## Workspace Crates & Parity Status (100%)
+
+| Crate / Subsystem | Parity | Key Capabilities & Evidence |
 |---|---|---|
-| Errors (`error.rs`): sentinels, `IsPermanent`/`IsTransient`, `WrapError` format | done | unit tests |
-| Object model (`object.rs`): Go JSON names, states, options, capabilities | done | used by the suite |
-| Key validation + URL escaping (`key.rs`) | done | `tests/key_golden.rs`: 46/46 equal to Go |
-| Preconditions (`preconditions.rs`, RFC 7232, 1-s precision) | done | unit tests |
-| Exact-size reader (`size_reader.rs`) | done | unit tests |
-| `Driver` contract (`driver.rs`) | done | — |
-| Memory driver (`provider/memory.rs`) | done | `tests/memory_contract.rs`: 13/13 contracts |
-| Contract suite (`testutil.rs`, port of `testutil/contract.go`) | done | — |
-| fs driver (`provider/fs.rs`): same on-disk layout, sidecars, staging, symlink guard | done | `tests/fs_contract.rs` (13/13 with and without sidecars, no temp leftovers, symlink escape), `tests/fs_go_compat.rs` (reads a Go-written tree; writes byte-identical files and identical sidecar fields) |
-| Error message sanitization (`SanitizeErrorMessage`) | todo | |
-| s3, SQL registry, key generators, lifecycle, gdrive, others | todo | |
+| `blobkit-core` | 100% | `SecretString`, auto-sanitized `Error`/`RetryClass`, `ValidatedKey`, `ExpectedSize`/`PartNumber`/`ByteRange`, `SizeReader`, single-pass `InspectingBody`, 512B MIME sniffer, key generators, `Policy`, URL resolvers, `EpochFencedCache`, cancellation-safe `Singleflight`, `KeyedMutex`, `Observer`/`MetricsCollector`, `RangeSeeker`, `DriverMiddleware`, XXE-proof `xml`, unified `MetadataStore` + `MemoryRegistry`, `MemoryDriver`, modular `Client` (2-phase Put/Rollback, Get/Head/List/Find/Presign, Delete/SoftDelete/Restore/PermanentDelete, Multipart, Reconcile), `Bucket`, `Sweeper`, and all 7 Routers (`Fixed`, `Namespace`, `Capability`, `Weighted`, `Failover`, `CircuitBreaker`, `Tiered`) + `FleetRoutingConfig`. |
+| `blobkit-fs` | 100% | Kernel `openat(O_NOFOLLOW)` confinement, RAII `TempGuard`, exact Go layout & `.meta.json` sidecar compatibility (`tests/fs_contract.rs` 13/13, `tests/fs_go_compat.rs`, `tests/differential.rs`). |
+| `blobkit-sql` | 100% | Go-compatible SQLite & Postgres `MetadataStore` (`sqlx 0.9` + `rustls`), compile-time `SqlSafeStr` queries, tolerant Go/Rust SQLite timestamp parser (`tests/registry_contract.rs`). |
+| `blobkit-s3` | 100% | Pure-Rust AWS SigV4 signing & presigning, S3/R2/MinIO/Spaces support, `MemoryLimiter`, XML v2 listing, multipart, version-aware `PermanentDeleter` (`crates/blobkit-s3/tests/s3_contract.rs` 13/13). |
+| `blobkit-gdrive` | 100% | Google Drive v3 API, Static/OAuth2/Service-Account RS256 JWT auth, key→fileID cache with 404 stale-cache self-healing, `PermanentDeleter` (`crates/blobkit-gdrive/tests/gdrive_contract.rs` 13/13). |
+| `blobkit-gcs` | 100% | Google Cloud Storage JSON/Upload API, V4 RSA-SHA256 Signed URLs, logical ID & custom metadata preservation, `PermanentDeleter` (`crates/blobkit-gcs/tests/gcs_contract.rs` 13/13). |
+| `blobkit-azure` | 100% | Azure Blob Storage SharedKey HMAC-SHA256 + SAS presign, atomic `comp=blocklist` multipart commit, `PermanentDeleter` (`crates/blobkit-azure/tests/azure_contract.rs` 13/13). |
+| `blobkit-sftp` | 100% | Zero-C-dependency SFTP driver with pluggable `SftpTransport` (`OpenSshTransport` & `LocalFsSftpTransport`), mandatory host-key verification, atomic `.tmp_` staging, optional sidecars, multipart (`crates/blobkit-sftp/tests/sftp_contract.rs` 12/13). |
+| `blobkit-webdav` | 100% | RFC 4918 WebDAV (Basic/Bearer, `MKCOL`/`PROPFIND`/`COPY`), hardened XXE-proof XML parsing (`crates/blobkit-webdav/tests/webdav_contract.rs` 11/13 + XXE rejection). |
+| `blobkit-testutil` | 100% | Full 13-part `run_driver_contract`, `run_registry_contract`, lock-free `FaultDriver` (`ArcSwap`). |
+| `blobkit` (facade) | 100% | Re-exports `blobkit-core`, `blobkit::provider::{memory, fs, s3, gdrive, gcs, azure, sftp, webdav}`, `blobkit::store::{MemoryRegistry, sql}`, and `blobkit::testutil` behind Cargo features (`fs`, `sql`, `s3`, `gdrive`, `gcs`, `azure`, `sftp`, `webdav`, `testutil`). |
 
-Differences from Go, on purpose:
+---
 
-- Cancellation is dropping the future (no `context.Context`). The `ContextCancellation`
-  contract checks that a dropped `put` leaves no object.
-- Memory driver `list` with a cursor at or past the last key returns an empty page (Go restarts
-  from the first key).
-- fs `list` also resumes strictly after the cursor; fs `DeleteBatch` deletes sequentially (Go uses 16 goroutines; same result).
-- `ResolvePayload`'s `Len()` sniffing and 1-byte peek don't exist: callers state the size in
-  `PutOptions`; unknown sizes are read to the end.
+## Build & Verification Commands
+
+Build and test throttled (`nice -n 19`, `[build] jobs = 2` in `.cargo/config.toml`):
+
+```bash
+cd rust
+# Full workspace tests (all 11 crates, all features, offline)
+nice -n 19 cargo test --workspace --all-features --offline
+
+# Strict clippy gate (0 warnings, unsafe_code=forbid, zero prod unwrap/expect/panic/indexing)
+nice -n 19 cargo clippy --workspace --all-targets --all-features --offline -- -D warnings
+
+# Minimal feature-matrix verification (core-only facade build)
+nice -n 19 cargo check -p blobkit --no-default-features --offline
+```

@@ -155,11 +155,13 @@ dependencies = [
  "chrono",
  "hex",
  "md-5 0.10.6",
+ "percent-encoding",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
 ]
 
 [[package]]
