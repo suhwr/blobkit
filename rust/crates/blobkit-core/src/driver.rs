@@ -71,33 +71,133 @@ pub trait Driver: Send + Sync {
     /// Idempotent: deleting a missing key succeeds.
     async fn delete(&self, key: &str) -> Result<()>;
     /// Partial-failure aware batch deletion returning both deleted keys and any aggregated error.
-    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome;
-    async fn copy(&self, src: &str, dst: &str) -> Result<()>;
+    ///
+    /// Default implementation iterates sequentially over `self.delete(key)` and collects partial
+    /// deletions alongside the first error encountered.
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        let mut deleted = Vec::with_capacity(keys.len());
+        let mut first_err: Option<Error> = None;
+        for key in keys {
+            match self.delete(key).await {
+                Ok(()) => deleted.push(key.clone()),
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                }
+            }
+        }
+        BatchDeleteOutcome::partial(deleted, first_err)
+    }
+
+    /// Optional server-side copy (default returns `Kind::UnsupportedOperation`).
+    async fn copy(&self, _src: &str, dst: &str) -> Result<()> {
+        Err(Error::wrap(
+            "copy",
+            dst,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
     async fn list(&self, opts: &ListOptions) -> Result<ListResult>;
 
-    async fn presign_get(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl>;
-    async fn presign_put(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl>;
-    fn resolve_url(&self, key: &str) -> Result<String>;
+    /// Optional presigned GET URL generation (default returns `Kind::UnsupportedOperation`).
+    async fn presign_get(&self, key: &str, _opts: &PresignOptions) -> Result<PresignedUrl> {
+        Err(Error::wrap(
+            "presign_get",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
 
-    async fn create_multipart(&self, obj: &Object, opts: &PutOptions) -> Result<String>;
+    /// Optional presigned PUT URL generation (default returns `Kind::UnsupportedOperation`).
+    async fn presign_put(&self, key: &str, _opts: &PresignOptions) -> Result<PresignedUrl> {
+        Err(Error::wrap(
+            "presign_put",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Optional public URL resolver (default returns `Kind::UnsupportedOperation`).
+    fn resolve_url(&self, key: &str) -> Result<String> {
+        Err(Error::wrap(
+            "resolve_url",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Optional multipart upload session creation (default returns `Kind::UnsupportedOperation`).
+    async fn create_multipart(&self, obj: &Object, _opts: &PutOptions) -> Result<String> {
+        Err(Error::wrap(
+            "create_multipart",
+            &obj.key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Optional multipart part upload (default returns `Kind::UnsupportedOperation`).
     async fn upload_part(
         &self,
         key: &str,
-        upload_id: &str,
-        part_number: i32,
-        body: Body,
-        size: i64,
-    ) -> Result<String>;
+        _upload_id: &str,
+        _part_number: i32,
+        _body: Body,
+        _size: i64,
+    ) -> Result<String> {
+        Err(Error::wrap(
+            "upload_part",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Optional multipart completion (default returns `Kind::UnsupportedOperation`).
     async fn complete_multipart(
         &self,
         obj: &Object,
-        upload_id: &str,
-        parts: &[CompletedPart],
-    ) -> Result<Object>;
-    async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()>;
-    async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>>;
+        _upload_id: &str,
+        _parts: &[CompletedPart],
+    ) -> Result<Object> {
+        Err(Error::wrap(
+            "complete_multipart",
+            &obj.key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
 
-    async fn close(&self) -> Result<()>;
+    /// Optional multipart abort (default returns `Kind::UnsupportedOperation`).
+    async fn abort_multipart(&self, key: &str, _upload_id: &str) -> Result<()> {
+        Err(Error::wrap(
+            "abort_multipart",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Optional multipart part listing (default returns `Kind::UnsupportedOperation`).
+    async fn list_parts(&self, key: &str, _upload_id: &str) -> Result<Vec<CompletedPart>> {
+        Err(Error::wrap(
+            "list_parts",
+            key,
+            self.name(),
+            crate::error::Kind::UnsupportedOperation,
+        ))
+    }
+
+    /// Releases driver resources (default no-op).
+    async fn close(&self) -> Result<()> {
+        Ok(())
+    }
 
     /// Explicit Rust capability hook replacing Go's runtime `driver.(PermanentDeleter)` cast.
     ///

@@ -34,7 +34,7 @@ pub mod types;
 pub mod url;
 pub mod xml;
 
-pub use bucket::Bucket;
+pub use bucket::{Bucket, BucketWriter};
 pub use cache::{Cache, EpochFencedCache, LruCache};
 pub use client::{
     Client, ClientBuilder, DEFAULT_CACHE_TTL, DEFAULT_NEGATIVE_CACHE_TTL, ReconciliationReport,
@@ -54,7 +54,9 @@ pub use keygen::{
 pub use lifecycle::{
     DistributedLocker, LeaseGuard, OnSweepCallback, SweepResult, Sweeper, SweeperConfig,
 };
-pub use middleware::{DriverMiddleware, LatencyReporter, latency_middleware, wrap_driver};
+pub use middleware::{
+    DelegateDriver, DriverMiddleware, LatencyReporter, latency_middleware, wrap_driver,
+};
 pub use mime::{SNIFF_SIZE, detect_mime, sniff_body};
 pub use object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,

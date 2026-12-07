@@ -321,3 +321,67 @@ async fn gcs_passes_contract_and_preserves_logical_id_and_metadata() {
     assert_eq!(head.id, "01934b6e-logical-id");
     assert_eq!(head.metadata.get("tenant").map(String::as_str), Some("shiro"));
 }
+
+#[tokio::test]
+async fn gcs_driver_authenticates_via_gce_metadata_server() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let (base, _state) = start_gcs_mock().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+
+    let md_app = Router::new().route(
+        "/computeMetadata/v1/instance/service-accounts/default/token",
+        get(move |headers: HeaderMap| {
+            let calls = Arc::clone(&calls_ref);
+            async move {
+                if headers
+                    .get("metadata-flavor")
+                    .and_then(|v| v.to_str().ok())
+                    != Some("Google")
+                {
+                    return (StatusCode::FORBIDDEN, "missing Metadata-Flavor").into_response();
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "access_token": "gce-auto-token-123",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })
+                    .to_string(),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let md_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, md_app).await;
+    });
+
+    let drv = GcsDriver::new(Config {
+        name: "gcs-gce".into(),
+        bucket: "gcs-bucket".into(),
+        use_gce_metadata: true,
+        metadata_base_url: format!("http://{md_addr}"),
+        storage_api_base_url: format!("{base}/storage/v1"),
+        upload_api_base_url: format!("{base}/upload/storage/v1"),
+        ..Config::default()
+    })
+    .unwrap();
+
+    drv.put(
+        &Object::at("gce/hello.txt"),
+        body("from-gce"),
+        &PutOptions::sized(8),
+    )
+    .await
+    .unwrap();
+    let head = drv.head("gce/hello.txt").await.unwrap();
+    assert_eq!(head.size, 8);
+    // Token must be cached across requests (only 1 metadata server fetch)
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

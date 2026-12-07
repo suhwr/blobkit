@@ -364,3 +364,66 @@ async fn azure_driver_passes_full_13_contract_suite() {
         .unwrap();
     assert_eq!(got, big);
 }
+
+#[tokio::test]
+async fn azure_driver_authenticates_via_imds_managed_identity() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use blobkit_core::{Driver, Object, PutOptions, body};
+
+    let (endpoint, _state) = start_azure_mock().await;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+
+    let imds_app = Router::new().route(
+        "/metadata/identity/oauth2/token",
+        get(move |headers: HeaderMap, Query(q): Query<HashMap<String, String>>| {
+            let calls = Arc::clone(&calls_ref);
+            async move {
+                if headers.get("metadata").and_then(|v| v.to_str().ok()) != Some("true") {
+                    return (StatusCode::BAD_REQUEST, "missing Metadata: true").into_response();
+                }
+                if q.get("resource").map(String::as_str) != Some("https://storage.azure.com/") {
+                    return (StatusCode::BAD_REQUEST, "bad resource").into_response();
+                }
+                if q.get("client_id").map(String::as_str) != Some("uami-client-42") {
+                    return (StatusCode::BAD_REQUEST, "bad client_id").into_response();
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                (
+                    StatusCode::OK,
+                    r#"{"access_token":"azure-imds-token-xyz","expires_in":"3600"}"#,
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let imds_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, imds_app).await;
+    });
+
+    let drv = AzureDriver::new(Config {
+        name: "azure-imds".into(),
+        account_name: "devstoreaccount1".into(),
+        container: "blobs".into(),
+        custom_endpoint: endpoint,
+        use_managed_identity: true,
+        managed_identity_client_id: "uami-client-42".into(),
+        imds_base_url: format!("http://{imds_addr}"),
+        ..Config::default()
+    })
+    .unwrap();
+
+    drv.put(
+        &Object::at("imds/hello.txt"),
+        body("from-imds"),
+        &PutOptions::sized(9),
+    )
+    .await
+    .unwrap();
+    let head = drv.head("imds/hello.txt").await.unwrap();
+    assert_eq!(head.size, 9);
+    // Token must be cached across multiple Azure calls (only 1 IMDS fetch)
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}

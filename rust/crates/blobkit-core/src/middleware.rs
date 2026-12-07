@@ -200,6 +200,147 @@ impl PermanentDeleter for LatencyDriver {
     }
 }
 
+/// Convenience transparent delegating wrapper over any [`Driver`] (`middleware.go: DelegateDriver`).
+///
+/// Middleware authors can wrap [`DelegateDriver`] and override only the operations they intercept
+/// while preserving [`PermanentDeleter`] forwarding automatically.
+#[derive(Clone)]
+pub struct DelegateDriver {
+    inner: Arc<dyn Driver>,
+}
+
+impl std::fmt::Debug for DelegateDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DelegateDriver")
+            .field("inner", &self.inner.name())
+            .finish()
+    }
+}
+
+impl DelegateDriver {
+    #[must_use]
+    pub fn new(inner: Arc<dyn Driver>) -> Self {
+        Self { inner }
+    }
+
+    #[must_use]
+    pub fn inner(&self) -> &Arc<dyn Driver> {
+        &self.inner
+    }
+}
+
+#[async_trait]
+impl Driver for DelegateDriver {
+    fn name(&self) -> &str {
+        self.inner.name()
+    }
+
+    fn capabilities(&self) -> Capability {
+        self.inner.capabilities()
+    }
+
+    async fn put(&self, obj: &Object, body: Body, opts: &PutOptions) -> Result<Object> {
+        self.inner.put(obj, body, opts).await
+    }
+
+    async fn get(&self, key: &str, opts: &GetOptions) -> Result<ObjectReader> {
+        self.inner.get(key, opts).await
+    }
+
+    async fn head(&self, key: &str) -> Result<Object> {
+        self.inner.head(key).await
+    }
+
+    async fn delete(&self, key: &str) -> Result<()> {
+        self.inner.delete(key).await
+    }
+
+    async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        self.inner.delete_batch(keys).await
+    }
+
+    async fn copy(&self, src: &str, dst: &str) -> Result<()> {
+        self.inner.copy(src, dst).await
+    }
+
+    async fn list(&self, opts: &ListOptions) -> Result<ListResult> {
+        self.inner.list(opts).await
+    }
+
+    async fn presign_get(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
+        self.inner.presign_get(key, opts).await
+    }
+
+    async fn presign_put(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
+        self.inner.presign_put(key, opts).await
+    }
+
+    fn resolve_url(&self, key: &str) -> Result<String> {
+        self.inner.resolve_url(key)
+    }
+
+    async fn create_multipart(&self, obj: &Object, opts: &PutOptions) -> Result<String> {
+        self.inner.create_multipart(obj, opts).await
+    }
+
+    async fn upload_part(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: i32,
+        body: Body,
+        size: i64,
+    ) -> Result<String> {
+        self.inner
+            .upload_part(key, upload_id, part_number, body, size)
+            .await
+    }
+
+    async fn complete_multipart(
+        &self,
+        obj: &Object,
+        upload_id: &str,
+        parts: &[CompletedPart],
+    ) -> Result<Object> {
+        self.inner.complete_multipart(obj, upload_id, parts).await
+    }
+
+    async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
+        self.inner.abort_multipart(key, upload_id).await
+    }
+
+    async fn list_parts(&self, key: &str, upload_id: &str) -> Result<Vec<CompletedPart>> {
+        self.inner.list_parts(key, upload_id).await
+    }
+
+    async fn close(&self) -> Result<()> {
+        self.inner.close().await
+    }
+
+    fn permanent_deleter(&self) -> Option<&dyn PermanentDeleter> {
+        self.inner
+            .permanent_deleter()
+            .map(|_| self as &dyn PermanentDeleter)
+    }
+}
+
+#[async_trait]
+impl PermanentDeleter for DelegateDriver {
+    async fn permanent_delete(&self, key: &str) -> Result<()> {
+        match self.inner.permanent_deleter() {
+            Some(pd) => pd.permanent_delete(key).await,
+            None => self.inner.delete(key).await,
+        }
+    }
+
+    async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        match self.inner.permanent_deleter() {
+            Some(pd) => pd.permanent_delete_batch(keys).await,
+            None => self.inner.delete_batch(keys).await,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

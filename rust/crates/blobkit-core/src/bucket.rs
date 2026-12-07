@@ -1,9 +1,14 @@
 //! Lightweight stateless key-value [`Bucket`] wrapper over a single [`Driver`] (`bucket.go`).
 
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+
+use tokio::io::{AsyncWrite, AsyncWriteExt, DuplexStream};
+use tokio::task::JoinHandle;
 
 use crate::driver::{BatchDeleteOutcome, Driver};
-use crate::error::{Error, Result, is_not_found};
+use crate::error::{Error, Kind, Result, is_not_found};
 use crate::key::ValidatedKey;
 use crate::object::{
     Body, Capability, CompletedPart, GetOptions, LifecycleState, ListOptions, ListResult, Object,
@@ -183,6 +188,34 @@ impl Bucket {
         RangeSeeker::open(Arc::clone(&self.driver), key).await
     }
 
+    /// Creates a push-based streaming [`BucketWriter`] backed by a bounded 64 KiB backpressure
+    /// pipe (`tokio::io::duplex`).
+    ///
+    /// Upgrade over Go's `BucketWriter`:
+    /// - Dropping a [`BucketWriter`] without calling [`BucketWriter::finish`] automatically aborts
+    ///   the background upload task so no partial/truncated object is ever committed.
+    /// - [`BucketWriter::finish`] returns the committed [`Object`].
+    pub fn new_writer(&self, key: &str, mut opts: PutOptions) -> Result<BucketWriter> {
+        let vkey = self.validate("new_writer", key)?;
+        opts.size = 0;
+        opts.explicit_size = false;
+        let (writer, reader) = tokio::io::duplex(64 * 1024);
+        let driver = Arc::clone(&self.driver);
+        let obj = Object {
+            key: vkey.into_inner(),
+            content_type: opts.content_type.clone(),
+            metadata: opts.metadata.clone(),
+            status: LifecycleState::Pending,
+            provider: driver.name().to_owned(),
+            ..Object::default()
+        };
+        let handle = tokio::spawn(async move { driver.put(&obj, Box::pin(reader), &opts).await });
+        Ok(BucketWriter {
+            writer: Some(writer),
+            handle: Some(handle),
+        })
+    }
+
     pub async fn create_multipart(&self, key: &str, opts: &PutOptions) -> Result<String> {
         let vkey = self.validate("create_multipart", key)?;
         let obj = Object {
@@ -238,5 +271,82 @@ impl Bucket {
 
     pub async fn close(&self) -> Result<()> {
         self.driver.close().await
+    }
+}
+
+/// Push-based `AsyncWrite` streaming writer with bounded 64 KiB backpressure and RAII abort-on-drop.
+pub struct BucketWriter {
+    writer: Option<DuplexStream>,
+    handle: Option<JoinHandle<Result<Object>>>,
+}
+
+impl std::fmt::Debug for BucketWriter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BucketWriter")
+            .field("active", &self.writer.is_some())
+            .finish()
+    }
+}
+
+impl BucketWriter {
+    /// Flushes and closes the stream, waits for storage persistence, and returns the committed [`Object`].
+    pub async fn finish(mut self) -> Result<Object> {
+        if let Some(mut w) = self.writer.take() {
+            w.shutdown().await?;
+        }
+        let Some(handle) = self.handle.take() else {
+            return Err(Error::new(Kind::Other, "bucket writer already finalized"));
+        };
+        handle
+            .await
+            .map_err(|e| Error::new(Kind::Other, format!("bucket writer task failed: {e}")))?
+    }
+
+    /// Explicitly aborts the streaming upload without committing any partial object.
+    pub fn abort(mut self) {
+        self.writer = None;
+        if let Some(h) = self.handle.take() {
+            h.abort();
+        }
+    }
+}
+
+impl Drop for BucketWriter {
+    fn drop(&mut self) {
+        self.writer = None;
+        if let Some(h) = self.handle.take() {
+            // Never commit a truncated stream if the caller dropped BucketWriter without finish().
+            h.abort();
+        }
+    }
+}
+
+impl AsyncWrite for BucketWriter {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        match self.writer.as_mut() {
+            Some(w) => Pin::new(w).poll_write(cx, buf),
+            None => Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "blobkit: bucket writer is closed",
+            ))),
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.writer.as_mut() {
+            Some(w) => Pin::new(w).poll_flush(cx),
+            None => Poll::Ready(Ok(())),
+        }
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        match self.writer.as_mut() {
+            Some(w) => Pin::new(w).poll_shutdown(cx),
+            None => Poll::Ready(Ok(())),
+        }
     }
 }

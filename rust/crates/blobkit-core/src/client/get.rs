@@ -6,16 +6,21 @@ use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 
+use crate::bucket::Bucket;
 use crate::client::{Client, ResolvedTarget};
 use crate::error::{Error, Kind, Result, is_not_found};
+use crate::key::ValidatedKey;
+use crate::keygen::{KeyInput, new_object_id};
 use crate::object::{
     GetOptions, LifecycleState, ListOptions, ListResult, Object, ObjectReader, PresignOptions,
-    PresignedUrl,
+    PresignedUrl, PutOptions,
 };
 use crate::observer::Operation;
-use crate::policy::sanitize_filename;
-use crate::registry::{Filter, Record};
+use crate::policy::{ValidationInput, sanitize_filename};
+use crate::registry::{Filter, Record, UploadSession};
 use crate::router::RouteContext;
+use crate::seeker::RangeSeeker;
+use crate::types::ExpectedSize;
 
 impl Client {
     /// Resolves either a logical `ObjectID` or a physical storage key into a [`ResolvedTarget`].
@@ -293,6 +298,43 @@ impl Client {
         reg.find(filter).await
     }
 
+    /// Returns `true` if the target (ObjectID or key) exists and is accessible.
+    pub async fn exists(&self, id_or_key: &str) -> Result<bool> {
+        match self.head(id_or_key).await {
+            Ok(_) => Ok(true),
+            Err(e) if is_not_found(&e) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Returns a stateless [`Bucket`] bound to a specific named provider from the client's router.
+    pub fn bucket(&self, provider_name: &str) -> Result<Bucket> {
+        let driver = self.router.select(&RouteContext {
+            op: Operation::Put,
+            key: String::new(),
+            namespace: String::new(),
+            forced_provider: provider_name.to_owned(),
+        })?;
+        Ok(Bucket::new(driver))
+    }
+
+    /// Opens a random-access [`RangeSeeker`] over an object identified by logical ID or storage key.
+    pub async fn open_seeker(&self, id_or_key: &str) -> Result<RangeSeeker> {
+        let target = self.resolve_target(id_or_key).await?;
+        let driver = self.router.select(&RouteContext {
+            op: Operation::Get,
+            key: target.key.clone(),
+            namespace: String::new(),
+            forced_provider: target.provider,
+        })?;
+        RangeSeeker::open(driver, &target.key).await
+    }
+
+    /// Queries expired committed unlocked objects across all providers.
+    pub async fn find_expired(&self, before: DateTime<Utc>, limit: usize) -> Result<Vec<Record>> {
+        self.find_expired_for_providers(before, &[], limit).await
+    }
+
     /// Queries expired committed unlocked objects scoped to `providers`.
     pub async fn find_expired_for_providers(
         &self,
@@ -307,6 +349,16 @@ impl Client {
             )
         })?;
         reg.find_expired_by_providers(before, providers, limit)
+            .await
+    }
+
+    /// Queries soft-deleted objects older than `cutoff` across all providers.
+    pub async fn find_soft_deleted(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        self.find_soft_deleted_for_providers(cutoff, &[], limit)
             .await
     }
 
@@ -332,6 +384,53 @@ impl Client {
             ..Filter::default()
         })
         .await
+    }
+
+    /// Queries stale `Pending`/`Aborted` objects older than `cutoff`, optionally scoped to providers.
+    pub async fn find_stale_aborted_for_providers(
+        &self,
+        cutoff: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        let reg = self.registry.as_ref().ok_or_else(|| {
+            Error::new(
+                Kind::UnsupportedOperation,
+                "registry is required for lifecycle queries",
+            )
+        })?;
+        let mut all = reg
+            .find(&Filter {
+                status: Some(LifecycleState::Aborted),
+                updated_before: Some(cutoff),
+                exclude_locked: true,
+                limit,
+                ..Filter::default()
+            })
+            .await?;
+        if !providers.is_empty() {
+            all.retain(|r| {
+                providers.contains(&r.provider)
+                    || (include_empty_provider && r.provider.is_empty())
+            });
+        }
+        Ok(all)
+    }
+
+    /// Queries expired active multipart upload sessions from the registry.
+    pub async fn find_stale_sessions(
+        &self,
+        before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        let reg = self.registry.as_ref().ok_or_else(|| {
+            Error::new(
+                Kind::UnsupportedOperation,
+                "registry is required for session queries",
+            )
+        })?;
+        reg.find_stale_sessions(before, limit).await
     }
 
     /// Resolves a public/CDN URL for an object ID or key.
@@ -368,7 +467,7 @@ impl Client {
         driver.presign_get(&target.key, opts).await
     }
 
-    /// Generates a presigned PUT URL for a key.
+    /// Generates a presigned PUT URL for a key directly on a provider.
     pub async fn presign_put(
         &self,
         key: &str,
@@ -384,34 +483,232 @@ impl Client {
         driver.presign_put(key, opts).await
     }
 
-    /// Replaces user-defined metadata in the registry and evicts cache.
+    /// Two-phase direct client upload (`Client.PresignPut` in Go): validates policy, allocates a
+    /// UUIDv7 `ObjectID` and validated key, persists a `Pending` registry record, and returns the
+    /// presigned PUT URL alongside the pending [`Object`]. Call [`Client::commit`] after the client
+    /// completes uploading directly to the storage backend.
+    pub async fn presign_put_with_record(
+        &self,
+        opts: PutOptions,
+        presign_opts: &PresignOptions,
+    ) -> Result<(PresignedUrl, Object)> {
+        let expected_size = ExpectedSize::from_put_options(&opts)?;
+        let clean_filename = sanitize_filename(&opts.filename);
+        let content_type = if !opts.content_type.is_empty() {
+            opts.content_type.clone()
+        } else if !presign_opts.content_type.is_empty() {
+            presign_opts.content_type.clone()
+        } else {
+            "application/octet-stream".into()
+        };
+
+        if let Some(policy) = &self.policy {
+            policy.validate(&ValidationInput {
+                namespace: &opts.namespace,
+                filename: &opts.filename,
+                content_type: &content_type,
+                expected_size,
+            })?;
+        }
+
+        let object_id = if opts.id.trim().is_empty() {
+            new_object_id()
+        } else {
+            opts.id.clone()
+        };
+        let vkey = if opts.key.trim().is_empty() {
+            self.key_gen.generate(&KeyInput {
+                id: object_id.clone(),
+                namespace: opts.namespace.clone(),
+                filename: clean_filename.clone(),
+                ext: String::new(),
+                created_at: None,
+            })?
+        } else {
+            ValidatedKey::parse(opts.key.trim())?
+        };
+
+        let driver = self.router.select(&RouteContext {
+            op: Operation::PresignPut,
+            key: vkey.as_str().to_owned(),
+            namespace: opts.namespace.clone(),
+            forced_provider: opts.provider.clone(),
+        })?;
+        let provider_name = driver.name().to_owned();
+        let visibility = opts.visibility.unwrap_or(self.default_visibility);
+        let now = Utc::now();
+
+        if let Some(reg) = &self.registry {
+            let pending = Record {
+                object_id: object_id.clone(),
+                namespace: opts.namespace.clone(),
+                owner_id: opts.owner_id.clone(),
+                key: vkey.as_str().to_owned(),
+                bucket: String::new(),
+                provider: provider_name.clone(),
+                mime_type: content_type.clone(),
+                size: opts.size.max(0),
+                checksum_sha256: String::new(),
+                etag: String::new(),
+                original_filename: clean_filename.clone(),
+                visibility,
+                status: LifecycleState::Pending,
+                metadata: opts.metadata.clone(),
+                retention_until: opts.retention_until,
+                expires_at: opts.expires_at,
+                legal_hold: opts.legal_hold,
+                client_checksum: opts.client_checksum.clone(),
+                created_at: now,
+                updated_at: now,
+                deleted_at: None,
+            };
+            reg.save(&pending).await?;
+        }
+
+        let url = match driver.presign_put(vkey.as_str(), presign_opts).await {
+            Ok(u) => u,
+            Err(e) => {
+                if let Some(reg) = &self.registry {
+                    let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                }
+                return Err(e);
+            }
+        };
+
+        let pending_obj = Object {
+            id: object_id,
+            namespace: opts.namespace,
+            owner_id: opts.owner_id,
+            key: vkey.into_inner(),
+            content_type,
+            original_filename: clean_filename,
+            visibility,
+            status: LifecycleState::Pending,
+            metadata: opts.metadata,
+            retention_until: opts.retention_until,
+            expires_at: opts.expires_at,
+            legal_hold: opts.legal_hold,
+            client_checksum: opts.client_checksum,
+            created_at: Some(now),
+            updated_at: Some(now),
+            provider: provider_name,
+            ..Object::default()
+        };
+        Ok((url, pending_obj))
+    }
+
+    /// Finalizes a direct upload started via [`Client::presign_put_with_record`].
+    ///
+    /// Verifies the object physically exists in storage via `driver.head`, enforces `Policy` size
+    /// ceilings against the actual uploaded size (automatically deleting the oversized blob and
+    /// marking `Aborted` if violated), and transitions the registry record to `Committed`.
+    pub async fn commit(&self, object_id: &str) -> Result<Object> {
+        let reg = self.registry.as_ref().ok_or_else(|| {
+            Error::new(Kind::UnsupportedOperation, "registry required for commit")
+        })?;
+        let mut rec = reg.get_by_id(object_id).await?;
+        let driver = self.router.select(&RouteContext {
+            op: Operation::Head,
+            key: rec.key.clone(),
+            namespace: rec.namespace.clone(),
+            forced_provider: rec.provider.clone(),
+        })?;
+        let head = driver.head(&rec.key).await?;
+
+        // Enforce Policy max/min object size against actual uploaded bytes!
+        if let Some(policy) = &self.policy {
+            let actual_size = u64::try_from(head.size.max(0)).unwrap_or(0);
+            if let Some(max) = policy.max_object_size
+                && max > 0
+                && actual_size > max
+            {
+                let _ = driver.delete(&rec.key).await;
+                let _ = reg.update_status(object_id, LifecycleState::Aborted).await;
+                self.evict_cache(&[object_id, &rec.key]);
+                return Err(Kind::UploadTooLarge.into());
+            }
+            if let Some(min) = policy.min_object_size
+                && actual_size < min
+            {
+                let _ = driver.delete(&rec.key).await;
+                let _ = reg.update_status(object_id, LifecycleState::Aborted).await;
+                self.evict_cache(&[object_id, &rec.key]);
+                return Err(Error::new(
+                    Kind::SizeMismatch,
+                    format!("uploaded object size {actual_size} below minimum {min}"),
+                ));
+            }
+        }
+
+        rec.bucket = head.bucket.clone();
+        rec.size = head.size;
+        rec.etag = head.etag.clone();
+        if !head.checksum_sha256.is_empty() {
+            rec.checksum_sha256 = head.checksum_sha256.clone();
+        }
+        if !head.content_type.is_empty() {
+            rec.mime_type = head.content_type.clone();
+        }
+        rec.status = LifecycleState::Committed;
+        rec.updated_at = Utc::now();
+        let saved = reg.save(&rec).await?;
+        self.evict_cache(&[&saved.object_id, &saved.key]);
+        Ok(saved.to_object())
+    }
+
+    /// Replaces user-defined metadata in the registry (resolves by ObjectID or storage key) and evicts cache.
     pub async fn update_metadata(
         &self,
-        object_id: &str,
+        id_or_key: &str,
         metadata: BTreeMap<String, String>,
     ) -> Result<()> {
         let reg = self.registry.as_ref().ok_or_else(|| {
             Error::new(Kind::UnsupportedOperation, "registry required for update_metadata")
         })?;
-        let rec = reg.get_by_id(object_id).await?;
-        reg.update_metadata(object_id, metadata).await?;
-        self.evict_cache(&[object_id, &rec.key]);
+        let target = self.resolve_target(id_or_key).await?;
+        reg.update_metadata(&target.object_id, metadata).await?;
+        self.evict_cache(&[&target.object_id, &target.key, id_or_key]);
         Ok(())
     }
 
-    /// Updates presentation filename in the registry without moving physical bytes.
-    pub async fn update_filename(&self, object_id: &str, new_filename: &str) -> Result<()> {
+    /// Updates user-defined metadata for multiple objects (IDs or keys) in a batch, evicting cache for each.
+    pub async fn batch_update_metadata(
+        &self,
+        updates: &BTreeMap<String, BTreeMap<String, String>>,
+    ) -> Result<()> {
+        if self.registry.is_none() {
+            return Err(Error::new(
+                Kind::UnsupportedOperation,
+                "registry required for batch_update_metadata",
+            ));
+        }
+        for (id_or_key, meta) in updates {
+            self.update_metadata(id_or_key, meta.clone()).await?;
+        }
+        Ok(())
+    }
+
+    /// Updates the presentation filename for an object (by ObjectID or storage key) without moving bytes.
+    pub async fn rename(&self, id_or_key: &str, new_filename: &str) -> Result<()> {
         let reg = self.registry.as_ref().ok_or_else(|| {
-            Error::new(Kind::UnsupportedOperation, "registry required for update_filename")
+            Error::new(Kind::UnsupportedOperation, "registry required for rename")
         })?;
+        if new_filename.trim().is_empty() {
+            return Err(Kind::InvalidFilename.into());
+        }
         let clean = sanitize_filename(new_filename);
         if clean.is_empty() {
             return Err(Kind::InvalidFilename.into());
         }
-        let rec = reg.get_by_id(object_id).await?;
-        reg.update_filename(object_id, &clean).await?;
-        self.evict_cache(&[object_id, &rec.key]);
+        let target = self.resolve_target(id_or_key).await?;
+        reg.update_filename(&target.object_id, &clean).await?;
+        self.evict_cache(&[&target.object_id, &target.key, id_or_key]);
         Ok(())
+    }
+
+    /// Alias for [`Client::rename`].
+    pub async fn update_filename(&self, id_or_key: &str, new_filename: &str) -> Result<()> {
+        self.rename(id_or_key, new_filename).await
     }
 
     /// Sets or clears a legal hold lock on a registry record.

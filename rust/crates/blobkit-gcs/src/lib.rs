@@ -38,6 +38,7 @@ use tokio_util::io::StreamReader;
 
 pub const DEFAULT_STORAGE_API_BASE_URL: &str = "https://storage.googleapis.com/storage/v1";
 pub const DEFAULT_UPLOAD_API_BASE_URL: &str = "https://storage.googleapis.com/upload/storage/v1";
+pub const DEFAULT_GCE_METADATA_BASE_URL: &str = "http://metadata.google.internal";
 pub const GCS_SCOPE: &str = "https://www.googleapis.com/auth/devstorage.full_control";
 pub const DEFAULT_CHUNK_SIZE: usize = 8 * 1024 * 1024;
 pub const MAX_PART_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -61,6 +62,10 @@ pub struct Config {
     pub public_base_url: String,
     pub storage_api_base_url: String,
     pub upload_api_base_url: String,
+    /// Enables automatic OAuth2 token fetching from the GCE/GKE/Cloud Run Metadata Server.
+    pub use_gce_metadata: bool,
+    /// Overrideable GCE metadata server base URL (defaults to `http://metadata.google.internal`).
+    pub metadata_base_url: String,
     /// Chunk size for GCS resumable streaming uploads (default 8 MiB).
     pub chunk_size: usize,
     pub request_timeout: Duration,
@@ -79,9 +84,91 @@ impl Default for Config {
             public_base_url: String::new(),
             storage_api_base_url: DEFAULT_STORAGE_API_BASE_URL.into(),
             upload_api_base_url: DEFAULT_UPLOAD_API_BASE_URL.into(),
+            use_gce_metadata: false,
+            metadata_base_url: DEFAULT_GCE_METADATA_BASE_URL.into(),
             chunk_size: DEFAULT_CHUNK_SIZE,
             request_timeout: Duration::from_secs(60),
         }
+    }
+}
+
+/// Pure-Rust GCE / GKE / Cloud Run Metadata Server OAuth2 [`TokenProvider`].
+pub struct GceMetadataTokenProvider {
+    endpoint: String,
+    http: reqwest::Client,
+    cached: tokio::sync::RwLock<Option<(SecretString, std::time::Instant)>>,
+}
+
+#[derive(Deserialize)]
+struct GceTokenResp {
+    access_token: String,
+    #[serde(default)]
+    expires_in: u64,
+}
+
+impl GceMetadataTokenProvider {
+    #[must_use]
+    pub fn new(metadata_base_url: &str, service_account: &str, http: reqwest::Client) -> Self {
+        let base = if metadata_base_url.trim().is_empty() {
+            DEFAULT_GCE_METADATA_BASE_URL
+        } else {
+            metadata_base_url.trim().trim_end_matches('/')
+        };
+        let acct = if service_account.trim().is_empty() {
+            "default"
+        } else {
+            service_account.trim()
+        };
+        Self {
+            endpoint: format!(
+                "{base}/computeMetadata/v1/instance/service-accounts/{acct}/token"
+            ),
+            http,
+            cached: tokio::sync::RwLock::new(None),
+        }
+    }
+}
+
+#[async_trait]
+impl TokenProvider for GceMetadataTokenProvider {
+    async fn access_token(&self) -> Result<SecretString> {
+        {
+            let guard = self.cached.read().await;
+            if let Some((tok, exp)) = guard.as_ref()
+                && std::time::Instant::now() < *exp
+            {
+                return Ok(tok.clone());
+            }
+        }
+        let resp = self
+            .http
+            .get(&self.endpoint)
+            .header("Metadata-Flavor", "Google")
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(
+                    Kind::InvalidCredentials,
+                    format!("gcs gce metadata request failed: {e}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(Error::new(
+                Kind::InvalidCredentials,
+                format!("gcs gce metadata status {}", resp.status().as_u16()),
+            ));
+        }
+        let parsed: GceTokenResp = resp.json().await.map_err(|e| {
+            Error::new(
+                Kind::InvalidCredentials,
+                format!("gcs gce metadata parse error: {e}"),
+            )
+        })?;
+        let ttl = parsed.expires_in.saturating_sub(60).max(30);
+        let tok = SecretString::new(parsed.access_token);
+        let mut guard = self.cached.write().await;
+        *guard = Some((tok.clone(), std::time::Instant::now() + Duration::from_secs(ttl)));
+        Ok(tok)
     }
 }
 
@@ -193,10 +280,26 @@ impl GcsDriver {
                 GCS_SCOPE,
                 http.clone(),
             )?)
+        } else if cfg.use_gce_metadata {
+            let mut md_builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+            if cfg.metadata_base_url.contains("127.0.0.1")
+                || cfg.metadata_base_url.contains("localhost")
+                || cfg.metadata_base_url.contains("[::1]")
+            {
+                md_builder = md_builder.no_proxy();
+            }
+            let md_http = md_builder
+                .build()
+                .map_err(|e| Error::new(Kind::Other, format!("gcs metadata http: {e}")))?;
+            Arc::new(GceMetadataTokenProvider::new(
+                &cfg.metadata_base_url,
+                &cfg.service_account_email,
+                md_http,
+            ))
         } else {
             return Err(Error::new(
                 Kind::InvalidCredentials,
-                "blobkit/gcs: bearer_token, service_account_json, GOOGLE_APPLICATION_CREDENTIALS, or token_provider required",
+                "blobkit/gcs: bearer_token, service_account_json, GOOGLE_APPLICATION_CREDENTIALS, use_gce_metadata, or token_provider required",
             ));
         };
 

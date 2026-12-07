@@ -31,6 +31,7 @@ use md5::Md5;
 use parking_lot::RwLock;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::Method;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use tokio_util::io::StreamReader;
 
@@ -38,6 +39,8 @@ type HmacSha256 = Hmac<Sha256>;
 
 pub const DEFAULT_API_VERSION: &str = "2020-10-02";
 pub const DEFAULT_ENDPOINT_SUFFIX: &str = "blob.core.windows.net";
+pub const DEFAULT_IMDS_BASE_URL: &str = "http://169.254.169.254";
+pub const AZURE_STORAGE_RESOURCE: &str = "https://storage.azure.com/";
 pub const DEFAULT_BLOCK_SIZE: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_SINGLE_PUT_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_PART_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
@@ -51,6 +54,12 @@ pub struct Config {
     pub sas_token: Option<SecretString>,
     /// Optional Azure AD / Entra ID OAuth2 Bearer token.
     pub bearer_token: Option<SecretString>,
+    /// Enables automatic OAuth2 token fetching from Azure Instance Metadata Service (IMDS).
+    pub use_managed_identity: bool,
+    /// Optional user-assigned Managed Identity client ID (`client_id` query param for IMDS).
+    pub managed_identity_client_id: String,
+    /// Overrideable Azure IMDS base URL (defaults to `http://169.254.169.254`).
+    pub imds_base_url: String,
     pub container: String,
     pub custom_endpoint: String,
     pub public_base_url: String,
@@ -68,6 +77,9 @@ impl Default for Config {
             account_key: None,
             sas_token: None,
             bearer_token: None,
+            use_managed_identity: false,
+            managed_identity_client_id: String::new(),
+            imds_base_url: DEFAULT_IMDS_BASE_URL.into(),
             container: String::new(),
             custom_endpoint: String::new(),
             public_base_url: String::new(),
@@ -76,6 +88,85 @@ impl Default for Config {
             max_single_put_bytes: DEFAULT_MAX_SINGLE_PUT_BYTES,
             request_timeout: Duration::from_secs(30),
         }
+    }
+}
+
+/// Pure-Rust Azure Instance Metadata Service (IMDS) Managed Identity token provider.
+pub struct ManagedIdentityTokenProvider {
+    endpoint: String,
+    http: reqwest::Client,
+    cached: tokio::sync::RwLock<Option<(SecretString, std::time::Instant)>>,
+}
+
+#[derive(Deserialize)]
+struct ImdsTokenResp {
+    access_token: String,
+    #[serde(default)]
+    expires_in: String,
+}
+
+impl ManagedIdentityTokenProvider {
+    #[must_use]
+    pub fn new(imds_base_url: &str, client_id: &str, http: reqwest::Client) -> Self {
+        let base = if imds_base_url.trim().is_empty() {
+            DEFAULT_IMDS_BASE_URL
+        } else {
+            imds_base_url.trim().trim_end_matches('/')
+        };
+        let mut endpoint = format!(
+            "{base}/metadata/identity/oauth2/token?api-version=2018-02-01&resource={}",
+            utf8_percent_encode(AZURE_STORAGE_RESOURCE, NON_ALPHANUMERIC)
+        );
+        if !client_id.trim().is_empty() {
+            endpoint.push_str("&client_id=");
+            endpoint.push_str(&utf8_percent_encode(client_id.trim(), NON_ALPHANUMERIC).to_string());
+        }
+        Self {
+            endpoint,
+            http,
+            cached: tokio::sync::RwLock::new(None),
+        }
+    }
+
+    pub async fn access_token(&self) -> Result<SecretString> {
+        {
+            let guard = self.cached.read().await;
+            if let Some((tok, exp)) = guard.as_ref()
+                && std::time::Instant::now() < *exp
+            {
+                return Ok(tok.clone());
+            }
+        }
+        let resp = self
+            .http
+            .get(&self.endpoint)
+            .header("Metadata", "true")
+            .send()
+            .await
+            .map_err(|e| {
+                Error::new(
+                    Kind::InvalidCredentials,
+                    format!("azure imds token request failed: {e}"),
+                )
+            })?;
+        if !resp.status().is_success() {
+            return Err(Error::new(
+                Kind::InvalidCredentials,
+                format!("azure imds token status {}", resp.status().as_u16()),
+            ));
+        }
+        let parsed: ImdsTokenResp = resp.json().await.map_err(|e| {
+            Error::new(
+                Kind::InvalidCredentials,
+                format!("azure imds token parse error: {e}"),
+            )
+        })?;
+        let expires_in = parsed.expires_in.trim().parse::<u64>().unwrap_or(3600);
+        let ttl = expires_in.saturating_sub(60).max(30);
+        let tok = SecretString::new(parsed.access_token);
+        let mut guard = self.cached.write().await;
+        *guard = Some((tok.clone(), std::time::Instant::now() + Duration::from_secs(ttl)));
+        Ok(tok)
     }
 }
 
@@ -89,6 +180,7 @@ pub struct AzureDriver {
     cfg: Config,
     endpoint: String,
     decoded_key: Option<Vec<u8>>,
+    msi: Option<ManagedIdentityTokenProvider>,
     http: reqwest::Client,
     sessions: RwLock<HashMap<String, BlockSession>>,
 }
@@ -148,10 +240,31 @@ impl AzureDriver {
             .build()
             .map_err(|e| Error::new(Kind::Other, format!("azure http client: {e}")))?;
 
+        let msi = if cfg.use_managed_identity {
+            let mut imds_builder = reqwest::Client::builder().timeout(Duration::from_secs(10));
+            if cfg.imds_base_url.contains("127.0.0.1")
+                || cfg.imds_base_url.contains("localhost")
+                || cfg.imds_base_url.contains("[::1]")
+            {
+                imds_builder = imds_builder.no_proxy();
+            }
+            let imds_http = imds_builder
+                .build()
+                .map_err(|e| Error::new(Kind::Other, format!("azure imds http: {e}")))?;
+            Some(ManagedIdentityTokenProvider::new(
+                &cfg.imds_base_url,
+                &cfg.managed_identity_client_id,
+                imds_http,
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             cfg,
             endpoint,
             decoded_key,
+            msi,
             http,
             sessions: RwLock::new(HashMap::new()),
         })
@@ -271,6 +384,12 @@ impl AzureDriver {
         } else if let Some(tok) = &self.cfg.bearer_token
             && !tok.is_empty()
         {
+            headers.insert(
+                "authorization".into(),
+                format!("Bearer {}", tok.expose_secret()),
+            );
+        } else if let Some(msi) = &self.msi {
+            let tok = msi.access_token().await.map_err(|e| self.err(op, key, e))?;
             headers.insert(
                 "authorization".into(),
                 format!("Bearer {}", tok.expose_secret()),

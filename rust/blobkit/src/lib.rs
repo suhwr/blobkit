@@ -3,7 +3,10 @@
 //! Re-exports [`blobkit_core`] and optional storage providers, registries, and test utilities
 //! behind Cargo feature flags.
 
+pub mod fleet;
+
 pub use blobkit_core::*;
+pub use fleet::Fleet;
 
 #[cfg(feature = "testutil")]
 pub use blobkit_testutil as testutil;

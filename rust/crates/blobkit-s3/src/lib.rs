@@ -6,6 +6,7 @@
 //! - Hardened XXE-proof XML parsing via [`blobkit_core::xml`].
 //! - Implements both [`Driver`] and [`PermanentDeleter`] (versioned object + delete-marker purge).
 
+pub mod credentials;
 pub mod limiter;
 pub mod sigv4;
 
@@ -83,6 +84,44 @@ impl Default for Config {
     }
 }
 
+impl Config {
+    /// Populates any unset credentials, region, or endpoint fields from standard AWS environment
+    /// variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`,
+    /// `AWS_REGION`/`AWS_DEFAULT_REGION`, `AWS_ENDPOINT_URL_S3`/`AWS_ENDPOINT_URL`) and
+    /// `~/.aws/credentials`.
+    #[must_use]
+    pub fn with_env_fallback(mut self) -> Self {
+        self.apply_env_fallback();
+        self
+    }
+
+    pub(crate) fn apply_env_fallback(&mut self) {
+        if self.access_key_id.trim().is_empty() && self.secret_access_key.is_empty()
+            && let Some(resolved) = credentials::resolve_default_credentials()
+        {
+            self.access_key_id = resolved.access_key_id;
+            self.secret_access_key = resolved.secret_access_key;
+            if self.session_token.is_none() {
+                self.session_token = resolved.session_token;
+            }
+        }
+        if (self.region.trim().is_empty() || self.region == DEFAULT_REGION)
+            && let Ok(r) = std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+            && !r.trim().is_empty()
+        {
+            self.region = r.trim().to_owned();
+        }
+        if self.endpoint.trim().is_empty()
+            && let Ok(ep) = std::env::var("AWS_ENDPOINT_URL_S3")
+                .or_else(|_| std::env::var("AWS_ENDPOINT_URL"))
+            && !ep.trim().is_empty()
+        {
+            self.endpoint = ep.trim().to_owned();
+        }
+    }
+}
+
 /// Pure-Rust S3 / R2 / MinIO [`Driver`] + [`PermanentDeleter`].
 pub struct S3Driver {
     cfg: Config,
@@ -109,6 +148,7 @@ impl S3Driver {
         if cfg.bucket.trim().is_empty() {
             return Err(Kind::BucketNotFound.into());
         }
+        cfg.apply_env_fallback();
         if cfg.name.trim().is_empty() {
             cfg.name = "s3".into();
         }
