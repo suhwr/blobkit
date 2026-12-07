@@ -172,7 +172,7 @@ impl<'de> Deserialize<'de> for ValidatedKey {
     }
 }
 
-/// Characters Go `url.PathEscape` leaves alone: unreserved plus `$&+,:;=@` (and not `/`).
+/// Characters Go `url.PathEscape` leaves alone: unreserved plus `$&+:=@` (and not `/`, `,`, `;`).
 const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
@@ -181,9 +181,7 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'$')
     .remove(b'&')
     .remove(b'+')
-    .remove(b',')
     .remove(b':')
-    .remove(b';')
     .remove(b'=')
     .remove(b'@');
 

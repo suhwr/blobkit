@@ -1,8 +1,6 @@
 //! Upload security policies, filename sanitization, and HTTP header injection defense
 //! (`policy.go`, `policy/policy.go`).
 
-use std::path::Path;
-
 use crate::error::{Error, Kind, Result};
 use crate::types::ExpectedSize;
 
@@ -91,12 +89,9 @@ impl Policy {
             }
         }
 
-        // 3. Extension policy
+        // 3. Extension policy (Go `filepath.Ext` semantics so dotfiles like `.exe` are checked)
         if !input.filename.is_empty() {
-            let ext = Path::new(input.filename)
-                .extension()
-                .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-                .unwrap_or_default();
+            let ext = crate::keygen::go_filepath_ext(input.filename).to_lowercase();
 
             if !self.denied_extensions.is_empty()
                 && self
@@ -168,10 +163,11 @@ pub fn sanitize_filename(raw: &str) -> String {
         return String::new();
     }
     let slash_norm = raw.replace('\\', "/");
-    let base = slash_norm
+    let stripped = slash_norm.trim_end_matches('/');
+    let base = stripped
         .rsplit('/')
         .next()
-        .unwrap_or(&slash_norm);
+        .unwrap_or(stripped);
     let cleaned: String = base
         .chars()
         .filter(|&c| {
@@ -212,10 +208,7 @@ fn match_mime(actual: &str, pattern: &str) -> bool {
 }
 
 fn check_mime_mismatch(filename: &str, mime: &str) -> Result<()> {
-    let ext = Path::new(filename)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy().to_ascii_lowercase()))
-        .unwrap_or_default();
+    let ext = crate::keygen::go_filepath_ext(filename).to_lowercase();
     if ext.is_empty() {
         return Ok(());
     }

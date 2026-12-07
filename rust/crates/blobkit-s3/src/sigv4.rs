@@ -98,7 +98,26 @@ pub struct PresignRequest<'a> {
     pub method: &'a str,
     pub expiry: Duration,
     pub extra_query: &'a [(String, String)],
+    pub signed_headers: &'a BTreeMap<String, String>,
     pub now: DateTime<Utc>,
+}
+
+/// AWS SigV4 Trimall: trims leading/trailing whitespace and collapses internal runs of spaces.
+fn collapse_header_whitespace(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    let mut prev_space = false;
+    for ch in v.trim().chars() {
+        if ch == ' ' || ch == '\t' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out
 }
 
 /// Computes `Authorization`, `x-amz-date`, `x-amz-content-sha256`, and optional `x-amz-security-token`.
@@ -111,7 +130,7 @@ pub fn sign_headers(
 
     let mut headers: BTreeMap<String, String> = BTreeMap::new();
     for (k, v) in req.extra_headers {
-        headers.insert(k.to_ascii_lowercase(), v.trim().to_owned());
+        headers.insert(k.to_ascii_lowercase(), collapse_header_whitespace(v));
     }
     headers.insert("host".into(), req.host.to_owned());
     headers.insert("x-amz-content-sha256".into(), req.payload_sha256.to_owned());
@@ -177,6 +196,23 @@ pub fn presign_url(creds: &Credentials, req: &PresignRequest<'_>) -> Result<Stri
     let scope = format!("{date_stamp}/{}/s3/aws4_request", creds.region);
     let expires_secs = req.expiry.as_secs().clamp(1, 7 * 24 * 3600).to_string();
 
+    let mut headers: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in req.signed_headers {
+        headers.insert(k.to_ascii_lowercase(), collapse_header_whitespace(v));
+    }
+    headers.insert("host".into(), req.host.to_owned());
+
+    let mut canonical_headers = String::new();
+    let mut signed_names = Vec::with_capacity(headers.len());
+    for (k, v) in &headers {
+        canonical_headers.push_str(k);
+        canonical_headers.push(':');
+        canonical_headers.push_str(v);
+        canonical_headers.push('\n');
+        signed_names.push(k.as_str());
+    }
+    let signed_headers_str = signed_names.join(";");
+
     let mut params: Vec<(String, String)> = req.extra_query.to_vec();
     params.push(("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()));
     params.push((
@@ -185,7 +221,7 @@ pub fn presign_url(creds: &Credentials, req: &PresignRequest<'_>) -> Result<Stri
     ));
     params.push(("X-Amz-Date".into(), amz_date.clone()));
     params.push(("X-Amz-Expires".into(), expires_secs));
-    params.push(("X-Amz-SignedHeaders".into(), "host".into()));
+    params.push(("X-Amz-SignedHeaders".into(), signed_headers_str.clone()));
     if let Some(tok) = &creds.session_token
         && !tok.is_empty()
     {
@@ -198,8 +234,8 @@ pub fn presign_url(creds: &Credentials, req: &PresignRequest<'_>) -> Result<Stri
     let cq = canonical_query(&params);
     let cu = canonical_uri(req.path);
     let canonical_request = format!(
-        "{}\n{cu}\n{cq}\nhost:{}\n\nhost\nUNSIGNED-PAYLOAD",
-        req.method, req.host
+        "{}\n{cu}\n{cq}\n{canonical_headers}\n{signed_headers_str}\nUNSIGNED-PAYLOAD",
+        req.method
     );
     let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
     let string_to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -251,6 +287,7 @@ mod tests {
                 method: "GET",
                 expiry: Duration::from_secs(900),
                 extra_query: &[],
+                signed_headers: &BTreeMap::new(),
                 now,
             },
         )

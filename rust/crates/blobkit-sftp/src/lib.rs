@@ -288,8 +288,11 @@ impl OpenSshTransport {
             if stderr.contains("No such file") || stderr.contains("not found") {
                 return Err(Error::new(Kind::ObjectNotFound, stderr.into_owned()));
             }
-            if stderr.contains("Permission denied") {
+            if stderr.contains("Permission denied (") {
                 return Err(Error::new(Kind::InvalidCredentials, stderr.into_owned()));
+            }
+            if stderr.contains("Permission denied") {
+                return Err(Error::new(Kind::PermissionDenied, stderr.into_owned()));
             }
             return Err(Error::new(Kind::ProviderUnavailable, stderr.into_owned()));
         }
@@ -529,23 +532,23 @@ impl SftpTransport for LocalFsSftpTransport {
 
     async fn read_file(&self, rel_path: &str) -> Result<Vec<u8>> {
         let p = self.resolve(rel_path)?;
-        tokio::fs::read(p).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::new(Kind::ObjectNotFound, "sftp object not found")
-            } else {
-                Error::new(Kind::Other, format!("read_file: {e}"))
+        tokio::fs::read(p).await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::new(Kind::ObjectNotFound, "sftp object not found"),
+            std::io::ErrorKind::PermissionDenied => {
+                Error::new(Kind::PermissionDenied, format!("read_file: {e}"))
             }
+            _ => Error::new(Kind::Other, format!("read_file: {e}")),
         })
     }
 
     async fn stat(&self, rel_path: &str) -> Result<RemoteStat> {
         let p = self.resolve(rel_path)?;
-        let meta = tokio::fs::metadata(p).await.map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                Error::new(Kind::ObjectNotFound, "sftp object not found")
-            } else {
-                Error::new(Kind::Other, format!("stat: {e}"))
+        let meta = tokio::fs::metadata(p).await.map_err(|e| match e.kind() {
+            std::io::ErrorKind::NotFound => Error::new(Kind::ObjectNotFound, "sftp object not found"),
+            std::io::ErrorKind::PermissionDenied => {
+                Error::new(Kind::PermissionDenied, format!("stat: {e}"))
             }
+            _ => Error::new(Kind::Other, format!("stat: {e}")),
         })?;
         let modified = meta
             .modified()

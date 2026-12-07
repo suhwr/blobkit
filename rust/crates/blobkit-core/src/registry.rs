@@ -276,9 +276,11 @@ fn matches_filter(rec: &Record, f: &Filter, now: DateTime<Utc>) -> bool {
     if !f.original_filename.is_empty() && rec.original_filename != f.original_filename {
         return false;
     }
-    if let Some(status) = f.status
-        && rec.status != status
-    {
+    if let Some(status) = f.status {
+        if rec.status != status {
+            return false;
+        }
+    } else if rec.status == LifecycleState::Deleted {
         return false;
     }
     if !f.provider.is_empty() && rec.provider != f.provider {
@@ -341,9 +343,22 @@ impl MetadataStore for MemoryRegistry {
             stored.created_at = now;
         }
         stored.updated_at = now;
-        self.records
-            .write()
-            .insert(stored.object_id.clone(), stored.clone());
+        let mut map = self.records.write();
+        // Enforce unique active key across distinct object_ids (matching Go `registry/memory.go:48-54`).
+        if !stored.key.is_empty()
+            && stored.status != LifecycleState::Deleted
+            && map.values().any(|other| {
+                other.object_id != stored.object_id
+                    && other.key == stored.key
+                    && other.status != LifecycleState::Deleted
+            })
+        {
+            return Err(Error::new(
+                Kind::Other,
+                format!("key collision: key {:?} already registered", stored.key),
+            ));
+        }
+        map.insert(stored.object_id.clone(), stored.clone());
         Ok(stored)
     }
 
@@ -420,6 +435,9 @@ impl MetadataStore for MemoryRegistry {
         let Some(rec) = map.get_mut(object_id) else {
             return Err(Kind::ObjectNotFound.into());
         };
+        if rec.status == LifecycleState::Deleted {
+            return Err(Kind::ObjectNotFound.into());
+        }
         rec.metadata = metadata;
         rec.updated_at = Utc::now();
         Ok(())
@@ -433,6 +451,9 @@ impl MetadataStore for MemoryRegistry {
         let Some(rec) = map.get_mut(object_id) else {
             return Err(Kind::ObjectNotFound.into());
         };
+        if rec.status == LifecycleState::Deleted {
+            return Err(Kind::ObjectNotFound.into());
+        }
         rec.original_filename = new_filename.to_owned();
         rec.updated_at = Utc::now();
         Ok(())

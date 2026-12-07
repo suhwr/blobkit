@@ -3,8 +3,6 @@
 //! Produces Go-compatible object IDs (UUIDv7) and physical storage keys while returning a
 //! type-safe [`ValidatedKey`] directly.
 
-use std::path::Path;
-
 use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 
@@ -53,27 +51,42 @@ pub fn sanitize_key_path(raw: &str) -> String {
     stack.join("/")
 }
 
-/// Normalizes a file extension to lowercase dot-prefixed form (e.g. `".jpg"`).
+/// Go `filepath.Ext` semantics: returns the suffix starting at the last `.` in the final path
+/// element (including dotfiles such as `".gitignore"` and trailing dots such as `"file."`).
+#[must_use]
+pub(crate) fn go_filepath_ext(path: &str) -> &str {
+    let bytes = path.as_bytes();
+    let mut i = bytes.len();
+    while i > 0 {
+        i -= 1;
+        match bytes.get(i) {
+            Some(b'/' | b'\\') => return "",
+            Some(b'.') => return path.get(i..).unwrap_or(""),
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Normalizes a file extension to lowercase dot-prefixed form (e.g. `".jpg"`), matching Go
+/// `key.NormalizeExtension`.
 #[must_use]
 pub fn normalize_extension(filename: &str, explicit_ext: &str) -> String {
     let raw = if !explicit_ext.is_empty() {
-        explicit_ext.to_owned()
+        explicit_ext
     } else if !filename.is_empty() {
-        Path::new(filename)
-            .extension()
-            .map(|e| format!(".{}", e.to_string_lossy()))
-            .unwrap_or_default()
+        go_filepath_ext(filename)
     } else {
-        String::new()
+        ""
     };
-    let trimmed = raw.trim().to_ascii_lowercase();
-    if trimmed.is_empty() {
+    if raw.is_empty() {
         return String::new();
     }
-    if trimmed.starts_with('.') {
-        trimmed
+    let lowered = raw.trim().to_lowercase();
+    if lowered.starts_with('.') {
+        lowered
     } else {
-        format!(".{trimmed}")
+        format!(".{lowered}")
     }
 }
 

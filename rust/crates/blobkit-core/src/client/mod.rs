@@ -97,7 +97,7 @@ impl Default for ClientBuilder {
             registry: None,
             key_gen: None,
             url_resolver: None,
-            default_visibility: Visibility::Public,
+            default_visibility: Visibility::Private,
             policy: None,
             observer: None,
             cache: None,
@@ -244,23 +244,31 @@ impl Client {
 
     /// Gracefully closes all underlying drivers and registry connections.
     pub async fn close(&self) -> Result<()> {
-        let mut first_err: Option<Error> = None;
+        let mut errs: Vec<String> = Vec::new();
+        let mut first_kind: Option<Kind> = None;
         for d in self.router.all_drivers() {
-            if let Err(e) = d.close().await
-                && first_err.is_none()
-            {
-                first_err = Some(e);
+            if let Err(e) = d.close().await {
+                if first_kind.is_none() {
+                    first_kind = Some(e.kind);
+                }
+                errs.push(e.to_string());
             }
         }
         if let Some(reg) = &self.registry
             && let Err(e) = reg.close().await
-            && first_err.is_none()
         {
-            first_err = Some(e);
+            if first_kind.is_none() {
+                first_kind = Some(e.kind);
+            }
+            errs.push(e.to_string());
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(()),
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(Error::new(
+                first_kind.unwrap_or(Kind::Other),
+                errs.join("; "),
+            ))
         }
     }
 }

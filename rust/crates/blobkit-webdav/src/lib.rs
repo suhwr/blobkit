@@ -95,7 +95,10 @@ impl WebDavDriver {
         }
         let base_path = parsed.path().trim_end_matches('/').to_owned();
         cfg.public_base_url = cfg.public_base_url.trim_end_matches('/').to_owned();
-        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        let mut http_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
         if matches!(
             parsed.host_str(),
             Some("127.0.0.1" | "localhost" | "[::1]" | "::1")
@@ -376,6 +379,9 @@ impl Driver for WebDavDriver {
     async fn copy(&self, src: &str, dst: &str) -> Result<()> {
         let vsrc = ValidatedKey::parse(src)?;
         let vdst = ValidatedKey::parse(dst)?;
+        if vsrc == vdst {
+            return self.head(vsrc.as_str()).await.map(|_| ());
+        }
         self.ensure_parent_collections(&vdst).await?;
         let copy_method = Method::from_bytes(b"COPY")
             .map_err(|e| Error::new(Kind::Other, format!("copy method: {e}")))?;
@@ -400,7 +406,7 @@ impl Driver for WebDavDriver {
         let req_xml = r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getcontentlength/><D:getetag/><D:getcontenttype/><D:getlastmodified/><D:resourcetype/></D:prop></D:propfind>"#;
         let resp = self
             .apply_auth(self.http.request(propfind, &self.cfg.endpoint))
-            .header("depth", "infinity")
+            .header("depth", "1")
             .header("content-type", "application/xml; charset=utf-8")
             .body(req_xml)
             .send()
@@ -419,21 +425,43 @@ impl Driver for WebDavDriver {
 
         let mut objects = Vec::new();
         let mut prefixes = BTreeSet::new();
+        let base_prefix = if self.base_path.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("{}/", self.base_path)
+        };
         for node in root.children_named("response") {
             let Some(href) = node.child_text("href") else {
                 continue;
             };
-            let decoded = percent_encoding::percent_decode_str(href)
+            // Parse absolute `<D:href>` URLs before stripping `base_path` (Go `driver.go:528-536`).
+            let raw_path = Url::parse(href)
+                .map(|u| u.path().to_owned())
+                .unwrap_or_else(|_| href.to_owned());
+            let decoded = percent_encoding::percent_decode_str(&raw_path)
                 .decode_utf8_lossy()
                 .into_owned();
-            let rel = decoded
-                .strip_prefix(&self.base_path)
-                .unwrap_or(&decoded)
-                .trim_start_matches('/');
+            let rel = if decoded == self.base_path || decoded == base_prefix {
+                ""
+            } else if let Some(rest) = decoded.strip_prefix(&base_prefix) {
+                rest
+            } else {
+                decoded.trim_start_matches('/')
+            };
             if rel.is_empty() || rel.ends_with('/') {
                 continue;
             }
-            if let Some(prop) = node.find_descendant("prop") {
+            // Select the `<propstat>` with HTTP 200 status (falling back to first `<propstat>` if
+            // status is omitted by a minimal server; Go `driver.go:541-551`).
+            let chosen_prop = node
+                .children_named("propstat")
+                .find(|ps| {
+                    ps.child_text("status")
+                        .is_none_or(|st| st.contains("200"))
+                })
+                .and_then(|ps| ps.child("prop"))
+                .or_else(|| node.find_descendant("prop"));
+            if let Some(prop) = chosen_prop {
                 if prop
                     .child("resourcetype")
                     .and_then(|rt| rt.child("collection"))

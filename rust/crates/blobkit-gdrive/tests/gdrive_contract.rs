@@ -97,28 +97,37 @@ async fn handle_list(
 ) -> Response {
     let st = state.read();
     let qstr = q.get("q").cloned().unwrap_or_default();
-    let name_filter = qstr.split("name = '").nth(1).and_then(|rest| {
-        let mut out = String::new();
-        let mut chars = rest.chars().peekable();
-        while let Some(c) = chars.next() {
-            if c == '\\' {
-                if let Some(next) = chars.next() {
-                    out.push(next);
+    let parse_quoted = |marker: &str| {
+        qstr.split(marker).nth(1).and_then(|rest| {
+            let mut out = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(next) = chars.next() {
+                        out.push(next);
+                    }
+                } else if c == '\'' {
+                    return Some(out);
+                } else {
+                    out.push(c);
                 }
-            } else if c == '\'' {
-                return Some(out);
-            } else {
-                out.push(c);
             }
-        }
-        None
-    });
+            None
+        })
+    };
+    let key_filter = parse_quoted("value='").or_else(|| parse_quoted("name = '"));
 
     let files: Vec<serde_json::Value> = st
         .files
         .values()
-        .filter(|f| match &name_filter {
-            Some(target) => &f.name == target,
+        .filter(|f| match &key_filter {
+            Some(target) => {
+                f.app_properties
+                    .get("blobkit_key")
+                    .map(String::as_str)
+                    == Some(target.as_str())
+                    || &f.name == target
+            }
             None => true,
         })
         .map(file_json)
@@ -183,6 +192,12 @@ async fn handle_copy_file(
     };
     cloned.id = uuid::Uuid::new_v4().to_string();
     cloned.name = dst_name;
+    if let Some(props) = req
+        .get("appProperties")
+        .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok())
+    {
+        cloned.app_properties = props;
+    }
     cloned.modified_time = Utc::now();
     let resp = file_json(&cloned).to_string();
     st.files.insert(cloned.id.clone(), cloned);
@@ -259,6 +274,14 @@ async fn handle_upload_patch(
     body: Bytes,
 ) -> Response {
     let (meta, data) = parse_multipart_related(&headers, &body);
+    // Real Google Drive API v3 rejects `parents` in PATCH with HTTP 403 `fieldNotWritable`.
+    if meta.get("parents").is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            r#"{"error":{"errors":[{"reason":"fieldNotWritable","message":"The parents field is not directly writable in update requests."}]}}"#,
+        )
+            .into_response();
+    }
     let mut st = state.write();
     let Some(existing) = st.files.get_mut(&id) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();

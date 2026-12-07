@@ -67,9 +67,26 @@ where
                 let inflight_ref = Arc::clone(&self.inflight);
                 let cleanup_key = key;
                 tokio::spawn(async move {
+                    struct CleanupGuard<K: Eq + Hash, V> {
+                        inflight: Arc<Mutex<HashMap<K, watch::Receiver<SharedOutcome<V>>>>>,
+                        key: Option<K>,
+                    }
+                    impl<K: Eq + Hash, V> Drop for CleanupGuard<K, V> {
+                        fn drop(&mut self) {
+                            if let Some(k) = self.key.take() {
+                                self.inflight.lock().remove(&k);
+                            }
+                        }
+                    }
+                    let mut guard = CleanupGuard {
+                        inflight: inflight_ref,
+                        key: Some(cleanup_key),
+                    };
                     let outcome = fut.await;
                     // Remove before publishing so subsequent callers after completion start fresh.
-                    inflight_ref.lock().remove(&cleanup_key);
+                    if let Some(k) = guard.key.take() {
+                        guard.inflight.lock().remove(&k);
+                    }
                     let _ = tx.send(Some(outcome));
                 });
                 rx

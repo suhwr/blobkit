@@ -241,11 +241,23 @@ impl GcsDriver {
         if cfg.bucket.is_empty() {
             return Err(Kind::BucketNotFound.into());
         }
+        if cfg.chunk_size == 0 {
+            cfg.chunk_size = DEFAULT_CHUNK_SIZE;
+        } else if !cfg.chunk_size.is_multiple_of(256 * 1024) {
+            return Err(Error::new(
+                Kind::Other,
+                "blobkit/gcs: chunk_size must be a multiple of 262144 bytes (256 KiB)",
+            ));
+        }
         cfg.storage_api_base_url = cfg.storage_api_base_url.trim_end_matches('/').to_owned();
         cfg.upload_api_base_url = cfg.upload_api_base_url.trim_end_matches('/').to_owned();
         cfg.public_base_url = cfg.public_base_url.trim_end_matches('/').to_owned();
 
-        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        // Do NOT apply a total transfer timeout that would abort large streaming transfers.
+        let mut http_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
         if cfg.storage_api_base_url.contains("127.0.0.1")
             || cfg.storage_api_base_url.contains("localhost")
             || cfg.storage_api_base_url.contains("[::1]")
@@ -339,14 +351,40 @@ impl GcsDriver {
     }
 
     fn map_status(status: reqwest::StatusCode, body: &str) -> Error {
-        let kind = match status.as_u16() {
-            404 => Kind::ObjectNotFound,
-            401 => Kind::InvalidCredentials,
-            403 => Kind::PermissionDenied,
-            304 | 412 | 416 => Kind::PreconditionFailed,
-            429 => Kind::RateLimited,
-            500..=599 => Kind::ProviderUnavailable,
-            _ => Kind::Other,
+        // Parse GCS JSON `error.errors[].reason` (Go `provider/gcs/errors.go:34-100`).
+        let reasons: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("errors"))
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.get("reason").and_then(|r| r.as_str()))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        let has_reason = |r: &str| reasons.iter().any(|x| x.eq_ignore_ascii_case(r));
+
+        let kind = if has_reason("notFound") {
+            Kind::ObjectNotFound
+        } else if has_reason("conditionNotMet") {
+            Kind::PreconditionFailed
+        } else if has_reason("rateLimitExceeded") || has_reason("userRateLimitExceeded") {
+            Kind::RateLimited
+        } else {
+            match status.as_u16() {
+                404 => Kind::ObjectNotFound,
+                401 => Kind::InvalidCredentials,
+                403 => Kind::PermissionDenied,
+                409 => Kind::ObjectLocked,
+                304 | 412 | 416 => Kind::PreconditionFailed,
+                429 => Kind::RateLimited,
+                500..=599 => Kind::ProviderUnavailable,
+                _ => Kind::Other,
+            }
         };
         Error::new(kind, format!("gcs status {}: {body}", status.as_u16()))
     }
@@ -465,11 +503,17 @@ impl GcsDriver {
         Ok(stored)
     }
 
-    fn sign_v4_url(&self, method: &str, key: &ValidatedKey, expiry: Duration) -> Result<PresignedUrl> {
+    fn sign_v4_url(
+        &self,
+        method: &str,
+        key: &ValidatedKey,
+        opts: &PresignOptions,
+    ) -> Result<PresignedUrl> {
         let signer = self
             .v4_signer
             .as_ref()
             .ok_or_else(|| Error::from(Kind::UnsupportedOperation))?;
+        let expiry = opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY);
         let now = Utc::now();
         let date_stamp = now.format("%Y%m%d").to_string();
         let amz_date = now.format("%Y%m%dT%H%M%SZ").to_string();
@@ -479,14 +523,48 @@ impl GcsDriver {
 
         let host = "storage.googleapis.com";
         let canonical_uri = format!("/{}/{}", self.cfg.bucket, key.escape_url_path());
-        let mut params = [
-            ("X-Goog-Algorithm", "GOOG4-RSA-SHA256".to_owned()),
-            ("X-Goog-Credential", credential),
-            ("X-Goog-Date", amz_date.clone()),
-            ("X-Goog-Expires", expires_secs.to_string()),
-            ("X-Goog-SignedHeaders", "host".to_owned()),
-        ];
-        params.sort_by(|a, b| a.0.cmp(b.0));
+
+        let mut hdrs: BTreeMap<String, String> = BTreeMap::new();
+        hdrs.insert("host".into(), host.to_owned());
+        let mut returned_signed = BTreeMap::new();
+        if method == "PUT" {
+            if !opts.content_type.is_empty() {
+                hdrs.insert("content-type".into(), opts.content_type.trim().to_owned());
+                returned_signed.insert("content-type".into(), opts.content_type.trim().to_owned());
+            }
+            if !opts.content_disposition.is_empty() {
+                hdrs.insert(
+                    "content-disposition".into(),
+                    opts.content_disposition.trim().to_owned(),
+                );
+                returned_signed.insert(
+                    "content-disposition".into(),
+                    opts.content_disposition.trim().to_owned(),
+                );
+            }
+        }
+        let mut canonical_headers = String::new();
+        let mut signed_names = Vec::with_capacity(hdrs.len());
+        for (k, v) in &hdrs {
+            canonical_headers.push_str(k);
+            canonical_headers.push(':');
+            canonical_headers.push_str(v);
+            canonical_headers.push('\n');
+            signed_names.push(k.as_str());
+        }
+        let signed_headers_str = signed_names.join(";");
+
+        let mut params: Vec<(String, String)> = opts
+            .query_params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        params.push(("X-Goog-Algorithm".into(), "GOOG4-RSA-SHA256".into()));
+        params.push(("X-Goog-Credential".into(), credential));
+        params.push(("X-Goog-Date".into(), amz_date.clone()));
+        params.push(("X-Goog-Expires".into(), expires_secs.to_string()));
+        params.push(("X-Goog-SignedHeaders".into(), signed_headers_str.clone()));
+        params.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
         let canonical_query = params
             .iter()
             .map(|(k, v)| {
@@ -500,7 +578,7 @@ impl GcsDriver {
             .join("&");
 
         let canonical_request = format!(
-            "{method}\n{canonical_uri}\n{canonical_query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD"
+            "{method}\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers_str}\nUNSIGNED-PAYLOAD"
         );
         let req_hash = hex::encode(Sha256::digest(canonical_request.as_bytes()));
         let string_to_sign = format!("GOOG4-RSA-SHA256\n{amz_date}\n{scope}\n{req_hash}");
@@ -512,12 +590,15 @@ impl GcsDriver {
             .map_err(|_| Error::new(Kind::InvalidCredentials, "gcs v4 url signing failed"))?;
         let sig_hex = hex::encode(sig);
         let url = format!("https://{host}{canonical_uri}?{canonical_query}&X-Goog-Signature={sig_hex}");
+        let clamped_dur = Duration::from_secs(expires_secs);
         let expires_at = now
-            + chrono::Duration::from_std(expiry).unwrap_or_else(|_| chrono::Duration::minutes(15));
+            + chrono::Duration::from_std(clamped_dur)
+                .unwrap_or_else(|_| chrono::Duration::minutes(15));
         Ok(PresignedUrl {
             url,
             method: method.to_owned(),
             expires_at,
+            signed_headers: returned_signed,
         })
     }
 }
@@ -752,12 +833,12 @@ impl Driver for GcsDriver {
 
     async fn presign_get(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
         let vkey = ValidatedKey::parse(key)?;
-        self.sign_v4_url("GET", &vkey, opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY))
+        self.sign_v4_url("GET", &vkey, opts)
     }
 
     async fn presign_put(&self, key: &str, opts: &PresignOptions) -> Result<PresignedUrl> {
         let vkey = ValidatedKey::parse(key)?;
-        self.sign_v4_url("PUT", &vkey, opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY))
+        self.sign_v4_url("PUT", &vkey, opts)
     }
 
     fn resolve_url(&self, key: &str) -> Result<String> {
@@ -929,58 +1010,95 @@ impl Driver for GcsDriver {
 impl PermanentDeleter for GcsDriver {
     async fn permanent_delete(&self, key: &str) -> Result<()> {
         let vkey = ValidatedKey::parse(key)?;
-        // List all object generations and purge each explicitly.
-        let url = format!(
-            "{}/b/{}/o?versions=true&prefix={}",
-            self.cfg.storage_api_base_url,
-            self.cfg.bucket,
-            Self::encode_key(vkey.as_str())
-        );
-        let auth = self.bearer_header().await?;
-        let resp = self
-            .http
-            .get(&url)
-            .header("authorization", auth.clone())
-            .send()
-            .await
-            .map_err(|e| self.err("permanent_delete", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
-        if resp.status().is_success()
-            && let Ok(lr) = resp.json::<GcsListResponse>().await
-        {
-            let matching: Vec<GcsObject> = lr
-                .items
-                .into_iter()
-                .filter(|g| g.name == vkey.as_str())
-                .collect();
-            if !matching.is_empty() {
-                for g in matching {
-                    let del_url = if g.generation.is_empty() {
-                        format!(
-                            "{}/b/{}/o/{}",
-                            self.cfg.storage_api_base_url,
-                            self.cfg.bucket,
-                            Self::encode_key(&g.name)
-                        )
-                    } else {
-                        format!(
-                            "{}/b/{}/o/{}?generation={}",
-                            self.cfg.storage_api_base_url,
-                            self.cfg.bucket,
-                            Self::encode_key(&g.name),
-                            g.generation
-                        )
-                    };
-                    let _ = self
-                        .http
-                        .delete(&del_url)
-                        .header("authorization", auth.clone())
-                        .send()
-                        .await;
-                }
-                return Ok(());
+        // Paginate `versions=true` and check every generation delete result (Go `driver.go:515-627`).
+        let mut matching = Vec::new();
+        let mut page_token = String::new();
+        let mut fallback_to_delete = false;
+        loop {
+            let mut url = format!(
+                "{}/b/{}/o?versions=true&prefix={}",
+                self.cfg.storage_api_base_url,
+                self.cfg.bucket,
+                Self::encode_key(vkey.as_str())
+            );
+            if !page_token.is_empty() {
+                url.push_str("&pageToken=");
+                url.push_str(&Self::encode_key(&page_token));
+            }
+            let auth = self.bearer_header().await?;
+            let resp = self
+                .http
+                .get(&url)
+                .header("authorization", auth)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "permanent_delete",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?;
+            let status = resp.status();
+            if status.as_u16() == 403 || status.as_u16() == 501 {
+                fallback_to_delete = true;
+                break;
+            }
+            if !status.is_success() {
+                let text = resp.text().await.unwrap_or_default();
+                return Err(self.err("permanent_delete", vkey.as_str(), Self::map_status(status, &text)));
+            }
+            let Ok(lr) = resp.json::<GcsListResponse>().await else {
+                fallback_to_delete = true;
+                break;
+            };
+            matching.extend(lr.items.into_iter().filter(|g| g.name == vkey.as_str()));
+            if lr.next_page_token.is_empty() {
+                break;
+            }
+            page_token = lr.next_page_token;
+        }
+        if fallback_to_delete || matching.is_empty() {
+            return self.delete(vkey.as_str()).await;
+        }
+        for g in matching {
+            let del_url = if g.generation.is_empty() {
+                format!(
+                    "{}/b/{}/o/{}",
+                    self.cfg.storage_api_base_url,
+                    self.cfg.bucket,
+                    Self::encode_key(&g.name)
+                )
+            } else {
+                format!(
+                    "{}/b/{}/o/{}?generation={}",
+                    self.cfg.storage_api_base_url,
+                    self.cfg.bucket,
+                    Self::encode_key(&g.name),
+                    g.generation
+                )
+            };
+            let auth = self.bearer_header().await?;
+            let resp = self
+                .http
+                .delete(&del_url)
+                .header("authorization", auth)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "permanent_delete",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?;
+            if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                let st = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(self.err("permanent_delete", vkey.as_str(), Self::map_status(st, &text)));
             }
         }
-        self.delete(vkey.as_str()).await
+        Ok(())
     }
 
     async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
@@ -1081,22 +1199,54 @@ impl GcsDriver {
                 "*".into()
             };
             let range_hdr = format!("bytes {offset}-{end}/{total_part}");
-            let resp = self
+            // Refresh bearer token per chunk so >1h uploads never hit 401; abort session on error.
+            let chunk_auth = match self.bearer_header().await {
+                Ok(a) => a,
+                Err(e) => {
+                    let _ = self.http.delete(&session_uri).send().await;
+                    return Err(e);
+                }
+            };
+            let resp = match self
                 .http
                 .put(&session_uri)
-                .header("authorization", auth.clone())
+                .header("authorization", chunk_auth.clone())
                 .header("content-range", range_hdr)
                 .body(current)
                 .send()
                 .await
-                .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = self
+                        .http
+                        .delete(&session_uri)
+                        .header("authorization", chunk_auth)
+                        .send()
+                        .await;
+                    return Err(self.err(
+                        "put",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    ));
+                }
+            };
             let status = resp.status();
             offset = offset.saturating_add(clen);
             if status.as_u16() == 308 && !is_last {
                 current = next;
-                next = read_next_chunk(sr, chunk_size)
-                    .await
-                    .map_err(|e| self.err("put", vkey.as_str(), e))?;
+                next = match read_next_chunk(sr, chunk_size).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        let _ = self
+                            .http
+                            .delete(&session_uri)
+                            .header("authorization", chunk_auth)
+                            .send()
+                            .await;
+                        return Err(self.err("put", vkey.as_str(), e));
+                    }
+                };
                 continue;
             }
             if !status.is_success() {

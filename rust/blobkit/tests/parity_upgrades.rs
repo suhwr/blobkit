@@ -134,6 +134,7 @@ impl Driver for PresignableMemoryDriver {
             url: format!("https://upload.example.test/{key}?sig=mock"),
             method: "PUT".into(),
             expires_at: Utc::now() + ChronoDuration::from_std(exp).unwrap_or_default(),
+            signed_headers: BTreeMap::new(),
         })
     }
 

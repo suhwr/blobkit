@@ -98,6 +98,8 @@ struct DriveFile {
     created_time: Option<DateTime<Utc>>,
     #[serde(default)]
     app_properties: BTreeMap<String, String>,
+    #[serde(default)]
+    trashed: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -120,6 +122,28 @@ struct DriveCreateMeta<'a> {
     app_properties: &'a BTreeMap<String, String>,
 }
 
+/// Google Drive v3 rejects `"parents"` on PATCH with HTTP 403 `fieldNotWritable`.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DrivePatchMeta<'a> {
+    name: &'a str,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    mime_type: &'a str,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    app_properties: &'a BTreeMap<String, String>,
+}
+
+const DRIVE_FILE_FIELDS: &str =
+    "id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties,trashed";
+
+fn key_basename(key: &str) -> &str {
+    key.rsplit('/').next().unwrap_or(key)
+}
+
+fn escape_drive_query(s: &str) -> String {
+    s.replace('\\', "\\\\").replace('\'', "\\'")
+}
+
 struct MultipartSession {
     key: ValidatedKey,
     obj: Object,
@@ -132,6 +156,7 @@ pub struct GDriveDriver {
     http: reqwest::Client,
     auth: Arc<dyn TokenProvider>,
     key_cache: RwLock<HashMap<String, String>>,
+    key_locks: blobkit_core::KeyedMutex<String>,
     sessions: RwLock<HashMap<String, MultipartSession>>,
 }
 
@@ -165,7 +190,12 @@ impl GDriveDriver {
         cfg.upload_api_base_url = cfg.upload_api_base_url.trim_end_matches('/').to_owned();
         cfg.public_base_url = cfg.public_base_url.trim_end_matches('/').to_owned();
 
-        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        // Match Go `httpClient.Timeout = 0`: do NOT apply a total transfer timeout that would
+        // abort large streaming uploads/downloads mid-transfer.
+        let mut http_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
         if cfg.drive_api_base_url.contains("127.0.0.1")
             || cfg.drive_api_base_url.contains("localhost")
             || cfg.drive_api_base_url.contains("[::1]")
@@ -200,6 +230,7 @@ impl GDriveDriver {
             http,
             auth,
             key_cache: RwLock::new(HashMap::new()),
+            key_locks: blobkit_core::KeyedMutex::new(),
             sessions: RwLock::new(HashMap::new()),
         })
     }
@@ -245,11 +276,38 @@ impl GDriveDriver {
     }
 
     fn map_status(status: reqwest::StatusCode, body: &str) -> Error {
+        // Parse Google API JSON `error.errors[].reason` (matching Go `provider/gdrive/errors.go:78-87`).
+        let reasons: Vec<String> = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| {
+                v.get("error")
+                    .and_then(|e| e.get("errors"))
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|item| item.get("reason").and_then(|r| r.as_str()))
+                            .map(str::to_owned)
+                            .collect()
+                    })
+            })
+            .unwrap_or_default();
+        let has_reason = |r: &str| reasons.iter().any(|x| x.eq_ignore_ascii_case(r));
+
         let kind = match status.as_u16() {
             404 => Kind::ObjectNotFound,
             401 => Kind::InvalidCredentials,
             403 => {
-                if body.to_ascii_lowercase().contains("quota") {
+                if has_reason("storageQuotaExceeded")
+                    || body.to_ascii_lowercase().contains("storagequotaexceeded")
+                {
+                    Kind::QuotaExceeded
+                } else if has_reason("rateLimitExceeded")
+                    || has_reason("userRateLimitExceeded")
+                    || has_reason("dailyLimitExceeded")
+                    || body.to_ascii_lowercase().contains("ratelimitexceeded")
+                {
+                    Kind::RateLimited
+                } else if body.to_ascii_lowercase().contains("quota") {
                     Kind::QuotaExceeded
                 } else {
                     Kind::PermissionDenied
@@ -263,37 +321,72 @@ impl GDriveDriver {
         Error::new(kind, format!("gdrive status {}: {body}", status.as_u16()))
     }
 
-    async fn lookup_file_by_key(&self, key: &str) -> Result<Option<DriveFile>> {
-        let escaped_key = key.replace('\\', "\\\\").replace('\'', "\\'");
+    async fn lookup_all_files_by_key(
+        &self,
+        key: &str,
+        include_trashed: bool,
+    ) -> Result<Vec<DriveFile>> {
+        let escaped_key = escape_drive_query(key);
+        let escaped_folder = escape_drive_query(&self.cfg.folder_id);
+        let trashed_clause = if include_trashed {
+            ""
+        } else {
+            " and trashed = false"
+        };
+        // Match Go `provider/gdrive/driver.go:879`: query `appProperties.blobkit_key` so existing
+        // Go-uploaded files (stored with `name = basename(key)`) are 100% visible.
         let q = format!(
-            "name = '{escaped_key}' and '{}' in parents and trashed = false",
-            self.cfg.folder_id
+            "'{escaped_folder}' in parents and appProperties has {{ key='blobkit_key' and value='{escaped_key}' }}{trashed_clause}"
         );
         let q_enc = utf8_percent_encode(&q, NON_ALPHANUMERIC).to_string();
-        let url = format!(
-            "{}/files?q={q_enc}&fields=files(id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties)&pageSize=1&supportsAllDrives={}&includeItemsFromAllDrives={}",
-            self.cfg.drive_api_base_url,
-            self.cfg.supports_all_drives,
-            self.cfg.supports_all_drives,
-        );
-        let auth = self.bearer_header().await?;
-        let resp = self
-            .http
-            .get(&url)
-            .header("authorization", auth)
-            .send()
-            .await
-            .map_err(|e| self.err("lookup", key, Error::new(Kind::ProviderUnavailable, e.to_string())))?;
-        if !resp.status().is_success() {
-            let st = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(self.err("lookup", key, Self::map_status(st, &text)));
+        let mut all = Vec::new();
+        let mut page_token: Option<String> = None;
+        loop {
+            let mut url = format!(
+                "{}/files?q={q_enc}&fields=nextPageToken,files({DRIVE_FILE_FIELDS})&pageSize=100&supportsAllDrives={}&includeItemsFromAllDrives={}",
+                self.cfg.drive_api_base_url,
+                self.cfg.supports_all_drives,
+                self.cfg.supports_all_drives,
+            );
+            if let Some(tok) = &page_token {
+                url.push_str("&pageToken=");
+                url.push_str(&utf8_percent_encode(tok, NON_ALPHANUMERIC).to_string());
+            }
+            let auth = self.bearer_header().await?;
+            let resp = self
+                .http
+                .get(&url)
+                .header("authorization", auth)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "lookup",
+                        key,
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?;
+            if !resp.status().is_success() {
+                let st = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(self.err("lookup", key, Self::map_status(st, &text)));
+            }
+            let list: DriveFileList = resp
+                .json()
+                .await
+                .map_err(|e| self.err("lookup", key, Error::new(Kind::Other, e.to_string())))?;
+            all.extend(list.files);
+            match list.next_page_token {
+                Some(t) if !t.is_empty() => page_token = Some(t),
+                _ => break,
+            }
         }
-        let list: DriveFileList = resp
-            .json()
-            .await
-            .map_err(|e| self.err("lookup", key, Error::new(Kind::Other, e.to_string())))?;
-        if let Some(f) = list.files.into_iter().next() {
+        Ok(all)
+    }
+
+    async fn lookup_file_by_key(&self, key: &str) -> Result<Option<DriveFile>> {
+        let files = self.lookup_all_files_by_key(key, false).await?;
+        if let Some(f) = files.into_iter().next() {
             self.cache_set(key, &f.id);
             Ok(Some(f))
         } else {
@@ -304,7 +397,7 @@ impl GDriveDriver {
 
     async fn fetch_file_meta(&self, key: &str, file_id: &str) -> Result<DriveFile> {
         let url = format!(
-            "{}/files/{file_id}?fields=id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties&supportsAllDrives={}",
+            "{}/files/{file_id}?fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
             self.cfg.drive_api_base_url, self.cfg.supports_all_drives
         );
         let auth = self.bearer_header().await?;
@@ -320,9 +413,15 @@ impl GDriveDriver {
             let text = resp.text().await.unwrap_or_default();
             return Err(self.err("head", key, Self::map_status(st, &text)));
         }
-        resp.json()
+        let file: DriveFile = resp
+            .json()
             .await
-            .map_err(|e| self.err("head", key, Error::new(Kind::Other, e.to_string())))
+            .map_err(|e| self.err("head", key, Error::new(Kind::Other, e.to_string())))?;
+        if file.trashed {
+            self.cache_evict(key);
+            return Err(self.err("head", key, Kind::ObjectNotFound));
+        }
+        Ok(file)
     }
 
     /// Resolves `DriveFile` metadata using the key→fileID cache with automatic single retry
@@ -342,7 +441,7 @@ impl GDriveDriver {
             .ok_or_else(|| self.err("resolve", key, Kind::ObjectNotFound))
     }
 
-    fn drive_file_to_object(&self, key: &str, f: DriveFile) -> Object {
+    fn drive_file_to_object(&self, key: &str, mut f: DriveFile) -> Object {
         let size = f
             .size
             .as_deref()
@@ -353,8 +452,13 @@ impl GDriveDriver {
         } else {
             format!("\"{}\"", f.id)
         };
+        let id = f
+            .app_properties
+            .remove("blobkit_id")
+            .unwrap_or_else(|| f.id.clone());
+        f.app_properties.remove("blobkit_key");
         Object {
-            id: f.app_properties.get("blobkit_id").cloned().unwrap_or_default(),
+            id,
             key: key.to_owned(),
             bucket: self.cfg.folder_id.clone(),
             size,
@@ -380,6 +484,7 @@ impl GDriveDriver {
         data: Vec<u8>,
         opts: &PutOptions,
     ) -> Result<Object> {
+        let _lock = self.key_locks.lock(key.as_str().to_owned()).await;
         let ct = if !opts.content_type.is_empty() {
             opts.content_type.clone()
         } else if !obj.content_type.is_empty() {
@@ -392,21 +497,51 @@ impl GDriveDriver {
         } else {
             opts.metadata.clone()
         };
+        props.insert("blobkit_key".into(), key.as_str().to_owned());
         if !obj.id.is_empty() {
             props.insert("blobkit_id".into(), obj.id.clone());
         }
 
         let existing = self.lookup_file_by_key(key.as_str()).await?;
         let auth = self.bearer_header().await?;
+        let base_name = key_basename(key.as_str());
 
         let boundary = format!("blobkit_{}", uuid::Uuid::new_v4().simple());
-        let meta_json = serde_json::to_string(&DriveCreateMeta {
-            name: key.as_str(),
-            parents: [&self.cfg.folder_id],
-            mime_type: &ct,
-            app_properties: &props,
-        })
-        .map_err(|e| self.err("put", key.as_str(), Error::new(Kind::Other, e.to_string())))?;
+        // Match Google Drive v3 & Go `provider/gdrive/multipart.go:365-372`:
+        // include `parents` ONLY on POST (create), NEVER on PATCH (update).
+        let (method, url, meta_json) = match existing {
+            Some(f) => (
+                reqwest::Method::PATCH,
+                format!(
+                    "{}/files/{}?uploadType=multipart&fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
+                    self.cfg.upload_api_base_url, f.id, self.cfg.supports_all_drives
+                ),
+                serde_json::to_string(&DrivePatchMeta {
+                    name: base_name,
+                    mime_type: &ct,
+                    app_properties: &props,
+                })
+                .map_err(|e| {
+                    self.err("put", key.as_str(), Error::new(Kind::Other, e.to_string()))
+                })?,
+            ),
+            None => (
+                reqwest::Method::POST,
+                format!(
+                    "{}/files?uploadType=multipart&fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
+                    self.cfg.upload_api_base_url, self.cfg.supports_all_drives
+                ),
+                serde_json::to_string(&DriveCreateMeta {
+                    name: base_name,
+                    parents: [&self.cfg.folder_id],
+                    mime_type: &ct,
+                    app_properties: &props,
+                })
+                .map_err(|e| {
+                    self.err("put", key.as_str(), Error::new(Kind::Other, e.to_string()))
+                })?,
+            ),
+        };
 
         let mut body_buf = Vec::with_capacity(meta_json.len().saturating_add(data.len()).saturating_add(256));
         body_buf.extend_from_slice(format!("--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n").as_bytes());
@@ -414,23 +549,6 @@ impl GDriveDriver {
         body_buf.extend_from_slice(format!("\r\n--{boundary}\r\nContent-Type: {ct}\r\n\r\n").as_bytes());
         body_buf.extend_from_slice(&data);
         body_buf.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-
-        let (method, url) = match existing {
-            Some(f) => (
-                reqwest::Method::PATCH,
-                format!(
-                    "{}/files/{}?uploadType=multipart&fields=id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties&supportsAllDrives={}",
-                    self.cfg.upload_api_base_url, f.id, self.cfg.supports_all_drives
-                ),
-            ),
-            None => (
-                reqwest::Method::POST,
-                format!(
-                    "{}/files?uploadType=multipart&fields=id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties&supportsAllDrives={}",
-                    self.cfg.upload_api_base_url, self.cfg.supports_all_drives
-                ),
-            ),
-        };
 
         let resp = self
             .http
@@ -604,16 +722,20 @@ impl Driver for GDriveDriver {
         if vsrc.as_str() == vdst.as_str() {
             return Ok(());
         }
-        if let Some(existing) = self.lookup_file_by_key(vdst.as_str()).await? {
-            let _ = self.delete(&existing.name).await;
-        }
+        let _lock = self.key_locks.lock(vdst.as_str().to_owned()).await;
+        // Record existing destination BEFORE copying, but delete it ONLY AFTER `/copy` succeeds
+        // so failed copies never destroy existing data (matching Go `driver.go:670,718-720`).
+        let old_dst = self.lookup_file_by_key(vdst.as_str()).await?;
         let url = format!(
-            "{}/files/{}/copy?fields=id,name&supportsAllDrives={}",
+            "{}/files/{}/copy?fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
             self.cfg.drive_api_base_url, src_file.id, self.cfg.supports_all_drives
         );
+        let mut props = src_file.app_properties;
+        props.insert("blobkit_key".into(), vdst.as_str().to_owned());
         let payload = serde_json::json!({
-            "name": vdst.as_str(),
+            "name": key_basename(vdst.as_str()),
             "parents": [self.cfg.folder_id],
+            "appProperties": props,
         });
         let auth = self.bearer_header().await?;
         let resp = self
@@ -631,6 +753,15 @@ impl Driver for GDriveDriver {
         }
         if let Ok(created) = resp.json::<DriveFile>().await {
             self.cache_set(vdst.as_str(), &created.id);
+        }
+        if let Some(old) = old_dst {
+            let del_url = format!(
+                "{}/files/{}?supportsAllDrives={}",
+                self.cfg.drive_api_base_url, old.id, self.cfg.supports_all_drives
+            );
+            if let Ok(a) = self.bearer_header().await {
+                let _ = self.http.delete(&del_url).header("authorization", a).send().await;
+            }
         }
         Ok(())
     }
@@ -679,7 +810,15 @@ impl Driver for GDriveDriver {
         let mut objects = Vec::new();
         let mut prefixes = BTreeSet::new();
         for f in all_files {
-            let Some(sub) = f.name.strip_prefix(&opts.prefix) else {
+            // Read logical key from `appProperties.blobkit_key`, falling back to `name`
+            // (matching Go `provider/gdrive/driver.go:787-790`).
+            let key = f
+                .app_properties
+                .get("blobkit_key")
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .unwrap_or_else(|| f.name.clone());
+            let Some(sub) = key.strip_prefix(&opts.prefix) else {
                 continue;
             };
             if !opts.delimiter.is_empty()
@@ -690,7 +829,7 @@ impl Driver for GDriveDriver {
                 prefixes.insert(format!("{}{part}", opts.prefix));
                 continue;
             }
-            let key = f.name.clone();
+            self.cache_set(&key, &f.id);
             objects.push(self.drive_file_to_object(&key, f));
         }
         objects.sort_by(|a, b| a.key.cmp(&b.key));
@@ -889,16 +1028,76 @@ impl Driver for GDriveDriver {
 #[async_trait]
 impl PermanentDeleter for GDriveDriver {
     async fn permanent_delete(&self, key: &str) -> Result<()> {
-        // Drive v3 DELETE `/files/{id}` bypasses trash and permanently purges the file.
-        self.delete(key).await
+        let vkey = ValidatedKey::parse(key)?;
+        let _lock = self.key_locks.lock(vkey.as_str().to_owned()).await;
+        // Match Go `provider/gdrive/driver.go:406-480`: purge ALL duplicates and trashed copies.
+        let files = self.lookup_all_files_by_key(vkey.as_str(), true).await?;
+        self.cache_evict(vkey.as_str());
+        for f in files {
+            let url = format!(
+                "{}/files/{}?supportsAllDrives={}",
+                self.cfg.drive_api_base_url, f.id, self.cfg.supports_all_drives
+            );
+            let auth = self.bearer_header().await?;
+            let resp = self
+                .http
+                .delete(&url)
+                .header("authorization", auth)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "permanent_delete",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?;
+            if !resp.status().is_success() && resp.status().as_u16() != 404 {
+                let st = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(self.err("permanent_delete", vkey.as_str(), Self::map_status(st, &text)));
+            }
+        }
+        Ok(())
     }
 
     async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
-        self.delete_batch(keys).await
+        let mut deleted = Vec::with_capacity(keys.len());
+        let mut errs = Vec::new();
+        for k in keys {
+            match ValidatedKey::parse(k) {
+                Ok(vk) => match self.permanent_delete(vk.as_str()).await {
+                    Ok(()) => deleted.push(vk.into_inner()),
+                    Err(e) => errs.push(format!("{k}: {e}")),
+                },
+                Err(e) => errs.push(format!("{k}: {e}")),
+            }
+        }
+        let error = if errs.is_empty() {
+            None
+        } else {
+            Some(self.err(
+                "permanent_delete_batch",
+                "",
+                Error::new(Kind::Other, errs.join("; ")),
+            ))
+        };
+        BatchDeleteOutcome::partial(deleted, error)
     }
 }
 
 impl GDriveDriver {
+    async fn abort_resumable_session(&self, session_uri: &str) {
+        if let Ok(auth) = self.bearer_header().await {
+            let _ = self
+                .http
+                .delete(session_uri)
+                .header("authorization", auth)
+                .send()
+                .await;
+        }
+    }
+
     async fn upload_resumable(
         &self,
         vkey: &ValidatedKey,
@@ -908,6 +1107,7 @@ impl GDriveDriver {
         chunk2: Vec<u8>,
         sr: &mut SizeReader<Body>,
     ) -> Result<Object> {
+        let _lock = self.key_locks.lock(vkey.as_str().to_owned()).await;
         let chunk_size = self.cfg.chunk_size.max(MIN_CHUNK_SIZE);
         let ct = if !opts.content_type.is_empty() {
             opts.content_type.clone()
@@ -916,31 +1116,66 @@ impl GDriveDriver {
         } else {
             "application/octet-stream".into()
         };
-        if let Some(existing) = self.lookup_file_by_key(vkey.as_str()).await? {
-            let _ = self.delete(&existing.name).await;
-        }
+        let existing = self.lookup_file_by_key(vkey.as_str()).await?;
         let mut props = obj.metadata.clone();
         props.extend(opts.metadata.clone());
-        let init_url = format!(
-            "{}/files?uploadType=resumable&fields=id,name,mimeType,size,md5Checksum,modifiedTime,createdTime,appProperties&supportsAllDrives={}",
-            self.cfg.upload_api_base_url, self.cfg.supports_all_drives
-        );
-        let meta = DriveCreateMeta {
-            name: vkey.as_str(),
-            parents: [&self.cfg.folder_id],
-            mime_type: ct.as_str(),
-            app_properties: &props,
-        };
+        props.insert("blobkit_key".into(), vkey.as_str().to_owned());
+        if !obj.id.is_empty() {
+            props.insert("blobkit_id".into(), obj.id.clone());
+        }
+        let base_name = key_basename(vkey.as_str());
         let auth = self.bearer_header().await?;
-        let init_resp = self
-            .http
-            .post(&init_url)
-            .header("authorization", auth.clone())
-            .header("x-upload-content-type", ct.as_str())
-            .json(&meta)
-            .send()
-            .await
-            .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+        // Atomic in-place PATCH when overwriting (never delete before upload succeeds!).
+        let init_resp = if let Some(f) = existing {
+            let patch_url = format!(
+                "{}/files/{}?uploadType=resumable&fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
+                self.cfg.upload_api_base_url, f.id, self.cfg.supports_all_drives
+            );
+            let meta = DrivePatchMeta {
+                name: base_name,
+                mime_type: ct.as_str(),
+                app_properties: &props,
+            };
+            self.http
+                .patch(&patch_url)
+                .header("authorization", auth)
+                .header("x-upload-content-type", ct.as_str())
+                .json(&meta)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "put",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?
+        } else {
+            let init_url = format!(
+                "{}/files?uploadType=resumable&fields={DRIVE_FILE_FIELDS}&supportsAllDrives={}",
+                self.cfg.upload_api_base_url, self.cfg.supports_all_drives
+            );
+            let meta = DriveCreateMeta {
+                name: base_name,
+                parents: [&self.cfg.folder_id],
+                mime_type: ct.as_str(),
+                app_properties: &props,
+            };
+            self.http
+                .post(&init_url)
+                .header("authorization", auth)
+                .header("x-upload-content-type", ct.as_str())
+                .json(&meta)
+                .send()
+                .await
+                .map_err(|e| {
+                    self.err(
+                        "put",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    )
+                })?
+        };
         if !init_resp.status().is_success() {
             let st = init_resp.status();
             let text = init_resp.text().await.unwrap_or_default();
@@ -970,26 +1205,49 @@ impl GDriveDriver {
                 "*".into()
             };
             let range_hdr = format!("bytes {offset}-{end}/{total_part}");
-            let resp = self
+            // Refresh bearer token per chunk so >1h uploads never fail with 401.
+            let chunk_auth = match self.bearer_header().await {
+                Ok(a) => a,
+                Err(e) => {
+                    self.abort_resumable_session(&session_uri).await;
+                    return Err(e);
+                }
+            };
+            let resp = match self
                 .http
                 .put(&session_uri)
-                .header("authorization", auth.clone())
+                .header("authorization", chunk_auth)
                 .header("content-range", range_hdr)
                 .body(current)
                 .send()
                 .await
-                .map_err(|e| self.err("put", vkey.as_str(), Error::new(Kind::ProviderUnavailable, e.to_string())))?;
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    self.abort_resumable_session(&session_uri).await;
+                    return Err(self.err(
+                        "put",
+                        vkey.as_str(),
+                        Error::new(Kind::ProviderUnavailable, e.to_string()),
+                    ));
+                }
+            };
             let status = resp.status();
             offset = offset.saturating_add(clen);
             if status.as_u16() == 308 && !is_last {
                 current = next;
-                next = read_next_chunk(sr, chunk_size)
-                    .await
-                    .map_err(|e| self.err("put", vkey.as_str(), e))?;
+                next = match read_next_chunk(sr, chunk_size).await {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.abort_resumable_session(&session_uri).await;
+                        return Err(self.err("put", vkey.as_str(), e));
+                    }
+                };
                 continue;
             }
             if !status.is_success() {
                 let text = resp.text().await.unwrap_or_default();
+                self.abort_resumable_session(&session_uri).await;
                 return Err(self.err("put", vkey.as_str(), Self::map_status(status, &text)));
             }
             if let Ok(df) = resp.json::<DriveFile>().await {
@@ -1000,9 +1258,13 @@ impl GDriveDriver {
                 break;
             }
             current = next;
-            next = read_next_chunk(sr, chunk_size)
-                .await
-                .map_err(|e| self.err("put", vkey.as_str(), e))?;
+            next = match read_next_chunk(sr, chunk_size).await {
+                Ok(v) => v,
+                Err(e) => {
+                    self.abort_resumable_session(&session_uri).await;
+                    return Err(self.err("put", vkey.as_str(), e));
+                }
+            };
         }
 
         let mut stored = match final_file {

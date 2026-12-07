@@ -153,17 +153,35 @@ impl Client {
                         .map(|o| o.key.trim_start_matches('/').to_owned())
                         .filter(|k| !k.is_empty())
                         .collect();
-                    let found_recs = reg.get_by_keys(&clean_keys).await.unwrap_or_default();
-                    let by_key: HashMap<&str, LifecycleState> = found_recs
-                        .iter()
-                        .map(|r| (r.key.as_str(), r.status))
-                        .collect();
-
-                    for obj in &list_res.objects {
-                        report.total_checked = report.total_checked.saturating_add(1);
-                        let clean = obj.key.trim_start_matches('/');
-                        if by_key.get(clean) != Some(&LifecycleState::Committed) {
-                            report.orphan_objects.push(obj.key.clone());
+                    match reg.get_by_keys(&clean_keys).await {
+                        Ok(found_recs) => {
+                            let by_key: HashMap<&str, LifecycleState> = found_recs
+                                .iter()
+                                .map(|r| (r.key.as_str(), r.status))
+                                .collect();
+                            for obj in &list_res.objects {
+                                report.total_checked = report.total_checked.saturating_add(1);
+                                let clean = obj.key.trim_start_matches('/');
+                                if by_key.get(clean) != Some(&LifecycleState::Committed) {
+                                    report.orphan_objects.push(obj.key.clone());
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            // Fall back to per-key lookup on batch error so transient DB errors
+                            // never produce a 1000-object false-orphan flood (Go `reconcile.go:132`).
+                            for obj in &list_res.objects {
+                                report.total_checked = report.total_checked.saturating_add(1);
+                                let clean = obj.key.trim_start_matches('/');
+                                match reg.get_by_key(clean).await {
+                                    Ok(rec) if rec.status == LifecycleState::Committed => {}
+                                    Ok(_) => report.orphan_objects.push(obj.key.clone()),
+                                    Err(e) if is_not_found(&e) => {
+                                        report.orphan_objects.push(obj.key.clone());
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
                         }
                     }
                 }

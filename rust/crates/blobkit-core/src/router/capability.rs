@@ -45,7 +45,7 @@ impl Router for CapabilityRouter {
         }
 
         let required = match rc.op {
-            Operation::Copy | Operation::Move => Capability::COPY,
+            Operation::Copy => Capability::COPY,
             Operation::UploadPart | Operation::Multipart => Capability::MULTIPART_SESSION,
             Operation::PresignGet => Capability::PRESIGN_GET,
             Operation::PresignPut => Capability::PRESIGN_PUT,

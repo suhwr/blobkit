@@ -15,8 +15,8 @@ use tokio::io::AsyncRead;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Visibility {
-    #[default]
     Public,
+    #[default]
     Private,
 }
 
@@ -129,7 +129,9 @@ pub struct Object {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub client_checksum: String,
     /// Go zero time when unset.
+    #[serde(default)]
     pub created_at: Option<DateTime<Utc>>,
+    #[serde(default)]
     pub updated_at: Option<DateTime<Utc>>,
     pub provider: String,
 }
@@ -275,6 +277,7 @@ pub struct PresignOptions {
     pub expiry: Option<Duration>,
     pub content_type: String,
     pub content_disposition: String,
+    pub query_params: BTreeMap<String, String>,
 }
 
 /// Go `PresignedURL`.
@@ -283,6 +286,8 @@ pub struct PresignedUrl {
     pub url: String,
     pub method: String,
     pub expires_at: DateTime<Utc>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signed_headers: BTreeMap<String, String>,
 }
 
 /// Go `Capability` bit set.

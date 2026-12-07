@@ -212,13 +212,20 @@ impl Sweeper {
             }
         }
 
-        // 3. Abort stale active multipart upload sessions
+        // 3. Abort stale active multipart upload sessions older than `multipart_stale_ttl`
         if let Some(reg) = self.client.registry() {
+            let session_cutoff = ChronoDuration::from_std(self.cfg.multipart_stale_ttl)
+                .map(|d| now - d)
+                .unwrap_or(now);
             for _ in 0..self.cfg.max_batches {
                 if cancel.is_cancelled() {
+                    res.errors.push(Kind::Canceled.to_string());
                     break;
                 }
-                let stale = match reg.find_stale_sessions(now, self.cfg.batch_size).await {
+                let stale = match reg
+                    .find_stale_sessions(session_cutoff, self.cfg.batch_size)
+                    .await
+                {
                     Ok(v) => v,
                     Err(e) => {
                         res.errors.push(format!("find stale sessions: {e}"));
@@ -232,6 +239,7 @@ impl Sweeper {
                 let mut aborted_in_batch = 0usize;
                 for sess in stale {
                     if !target_providers.is_empty()
+                        && !sess.provider.is_empty()
                         && !target_providers.iter().any(|p| p == &sess.provider)
                     {
                         continue;
@@ -331,7 +339,12 @@ impl Sweeper {
         match self.run_once(cancel).await {
             Ok(res) => {
                 if let Some(cb) = &self.cfg.on_sweep {
-                    cb(&res, None);
+                    let phase_err = if res.errors.is_empty() {
+                        None
+                    } else {
+                        Some(Error::new(Kind::Other, res.errors.join("; ")))
+                    };
+                    cb(&res, phase_err.as_ref());
                 }
             }
             Err(err) => {

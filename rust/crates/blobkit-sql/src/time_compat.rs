@@ -5,14 +5,16 @@
 //! Writing fixed-width UTC RFC3339 ensures lexicographical SQLite `<=` / `>=` comparisons are
 //! exact and readable by Go's `sql.Scanner`.
 
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, NaiveDateTime, Utc};
 
 use blobkit_core::error::{Error, Kind, Result};
 
-/// Encodes a UTC timestamp in canonical lexicographically sortable RFC3339 format.
+/// Encodes a UTC timestamp in space-separated fixed-width UTC format matching Go's SQLite driver
+/// (`"2026-01-02 03:04:05.123456789+00:00"`), ensuring exact lexicographical SQLite comparisons
+/// across mixed Go/Rust databases.
 #[must_use]
 pub fn format_sqlite_ts(ts: DateTime<Utc>) -> String {
-    ts.to_rfc3339_opts(SecondsFormat::Nanos, true)
+    ts.format("%Y-%m-%d %H:%M:%S%.9f+00:00").to_string()
 }
 
 /// Parses timestamps written by either Rust (`format_sqlite_ts`) or Go SQLite drivers.
@@ -21,15 +23,29 @@ pub fn parse_sqlite_ts(raw: &str) -> Result<DateTime<Utc>> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(trimmed) {
         return Ok(dt.with_timezone(&Utc));
     }
-    // Go `time.Time.String()` / SQLite formats: `2026-01-02 03:04:05.123456789+00:00` or `UTC`
+    // Handle Go `time.Time.String()` format: `2026-01-02 03:04:05.123456789 +0000 UTC`
+    // and SQLite formats: `2026-01-02 03:04:05+00:00`, `2026-01-02 03:04:05 UTC`
     let normalized = if let Some(s) = trimmed.strip_suffix(" UTC") {
-        format!("{s}+00:00")
+        let s = s.trim_end();
+        // If Go already included a numeric offset like ` +0000` or `+00:00`, keep it as-is.
+        if s.ends_with("00")
+            && (s.contains(" +") || s.contains(" -") || s.contains('+') || s.contains(':'))
+            && DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f %z")
+                .or_else(|_| DateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S %z"))
+                .is_ok()
+        {
+            s.to_owned()
+        } else {
+            format!("{s}+00:00")
+        }
     } else if let Some(s) = trimmed.strip_suffix('Z') {
         format!("{s}+00:00")
     } else {
         trimmed.to_owned()
     };
     let formats = [
+        "%Y-%m-%d %H:%M:%S%.f %z",
+        "%Y-%m-%d %H:%M:%S %z",
         "%Y-%m-%d %H:%M:%S%.f%:z",
         "%Y-%m-%d %H:%M:%S%:z",
         "%Y-%m-%dT%H:%M:%S%.f%:z",

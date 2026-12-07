@@ -105,7 +105,7 @@ impl Config {
                 self.session_token = resolved.session_token;
             }
         }
-        if (self.region.trim().is_empty() || self.region == DEFAULT_REGION)
+        if self.region.trim().is_empty()
             && let Ok(r) = std::env::var("AWS_REGION")
                 .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
             && !r.trim().is_empty()
@@ -130,6 +130,7 @@ pub struct S3Driver {
     creds: Credentials,
     http: reqwest::Client,
     limiter: MemoryLimiter,
+    versioning_unsupported: std::sync::atomic::AtomicBool,
 }
 
 impl std::fmt::Debug for S3Driver {
@@ -175,7 +176,13 @@ impl S3Driver {
             session_token: cfg.session_token.clone(),
             region: cfg.region.clone(),
         };
-        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        // Match Go `NewPooledHTTPTransport` + `http.Client{Timeout: 0}`: do NOT apply a total
+        // request timeout that would abort large streaming downloads/uploads mid-transfer.
+        let mut http_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .pool_max_idle_per_host(50)
+            .tcp_keepalive(Duration::from_secs(30));
         if matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
             http_builder = http_builder.no_proxy();
         }
@@ -193,6 +200,7 @@ impl S3Driver {
             creds,
             http,
             limiter,
+            versioning_unsupported: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -279,7 +287,11 @@ impl S3Driver {
                     let mapped = map_s3_status(status, &err_body, retry_after);
                     if attempt < self.cfg.max_retries && blobkit_core::is_transient(&mapped) {
                         attempt = attempt.saturating_add(1);
-                        tokio::time::sleep(Duration::from_millis(50u64.saturating_mul(u64::from(attempt)))).await;
+                        let backoff = retry_after.unwrap_or_else(|| {
+                            let shift = attempt.saturating_sub(1).min(5);
+                            Duration::from_millis(100u64.saturating_mul(1u64 << shift))
+                        });
+                        tokio::time::sleep(backoff.min(Duration::from_secs(5))).await;
                         continue;
                     }
                     return Err(self.err(op, key, mapped));
@@ -292,7 +304,11 @@ impl S3Driver {
                     };
                     if attempt < self.cfg.max_retries {
                         attempt = attempt.saturating_add(1);
-                        tokio::time::sleep(Duration::from_millis(50u64.saturating_mul(u64::from(attempt)))).await;
+                        let shift = attempt.saturating_sub(1).min(5);
+                        tokio::time::sleep(Duration::from_millis(
+                            100u64.saturating_mul(1u64 << shift),
+                        ))
+                        .await;
                         continue;
                     }
                     return Err(self.err(op, key, mapped));
@@ -359,6 +375,7 @@ impl S3Driver {
             xml.push_str("</Key>");
             if let Some(v) = vid
                 && !v.is_empty()
+                && v != "null"
             {
                 xml.push_str("<VersionId>");
                 xml.push_str(&escape_xml(v));
@@ -414,36 +431,79 @@ impl S3Driver {
     }
 
     async fn list_versions_for_key(&self, key: &str) -> Result<Vec<(String, Option<String>)>> {
-        let resp = self
-            .send_signed(
-                ("list_versions", key),
-                Method::GET,
-                None,
-                &[
-                    ("versions".into(), String::new()),
-                    ("prefix".into(), key.to_owned()),
-                ],
-                &BTreeMap::new(),
-                Vec::new(),
-            )
-            .await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| self.err("list_versions", key, Error::new(Kind::Other, e.to_string())))?;
         let mut out = Vec::new();
-        if let Ok(root) = parse_xml(&text) {
+        let mut key_marker = String::new();
+        let mut vid_marker = String::new();
+        loop {
+            let mut query = vec![
+                ("versions".into(), String::new()),
+                ("prefix".into(), key.to_owned()),
+            ];
+            if !key_marker.is_empty() {
+                query.push(("key-marker".into(), key_marker.clone()));
+            }
+            if !vid_marker.is_empty() {
+                query.push(("version-id-marker".into(), vid_marker.clone()));
+            }
+            let resp = self
+                .send_signed(
+                    ("list_versions", key),
+                    Method::GET,
+                    None,
+                    &query,
+                    &BTreeMap::new(),
+                    Vec::new(),
+                )
+                .await?;
+            let text = resp.text().await.map_err(|e| {
+                self.err("list_versions", key, Error::new(Kind::Other, e.to_string()))
+            })?;
+            let Ok(root) = parse_xml(&text) else {
+                break;
+            };
             for tag in ["Version", "DeleteMarker"] {
                 for node in root.children_named(tag) {
                     if node.child_text("Key") == Some(key) {
-                        let vid = node.child_text("VersionId").map(str::to_owned);
+                        let vid = node
+                            .child_text("VersionId")
+                            .filter(|v| !v.is_empty() && *v != "null")
+                            .map(str::to_owned);
                         out.push((key.to_owned(), vid));
                     }
                 }
             }
+            if root.child_text("IsTruncated") != Some("true") {
+                break;
+            }
+            let next_km = root.child_text("NextKeyMarker").unwrap_or("").to_owned();
+            let next_vm = root
+                .child_text("NextVersionIdMarker")
+                .unwrap_or("")
+                .to_owned();
+            if next_km.is_empty() && next_vm.is_empty() {
+                break;
+            }
+            key_marker = next_km;
+            vid_marker = next_vm;
         }
         Ok(out)
     }
+}
+
+fn check_xml_200_error(body: &str) -> Option<Error> {
+    let root = parse_xml(body).ok()?;
+    if root.name == "Error" {
+        return Some(map_s3_status(reqwest::StatusCode::INTERNAL_SERVER_ERROR, body, None));
+    }
+    if let Some(err_node) = root.children_named("Error").next() {
+        let code = err_node.child_text("Code").unwrap_or("InternalError");
+        let msg = err_node.child_text("Message").unwrap_or(body);
+        return Some(Error::new(
+            Kind::ProviderUnavailable,
+            format!("s3 200-OK XML error {code}: {msg}"),
+        ));
+    }
+    None
 }
 
 fn map_s3_status(status: reqwest::StatusCode, body: &str, retry_after: Option<Duration>) -> Error {
@@ -456,14 +516,20 @@ fn map_s3_status(status: reqwest::StatusCode, body: &str, retry_after: Option<Du
         (404, "NoSuchBucket") => Kind::BucketNotFound,
         (404, "NoSuchUpload") => Kind::SessionNotFound,
         (404, _) => Kind::ObjectNotFound,
-        (401, _) | (403, "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "ExpiredToken") => {
-            Kind::InvalidCredentials
-        }
+        (401, _)
+        | (
+            403,
+            "InvalidAccessKeyId" | "SignatureDoesNotMatch" | "ExpiredToken" | "InvalidToken",
+        ) => Kind::InvalidCredentials,
         (403, _) => Kind::PermissionDenied,
+        (405 | 501, _) => Kind::UnsupportedOperation,
         (304 | 412 | 416, _) => Kind::PreconditionFailed,
-        (429, _) | (503, "SlowDown") => Kind::RateLimited,
-        (500..=599, _) => Kind::ProviderUnavailable,
+        (429, _) | (503, "SlowDown" | "Throttling" | "ThrottlingException") => Kind::RateLimited,
+        (400, "EntityTooLarge") => Kind::UploadTooLarge,
+        (400, "BadDigest" | "InvalidDigest") => Kind::ChecksumMismatch,
+        (400, "RequestTimeout") => Kind::ProviderUnavailable,
         (400, "InvalidPart" | "InvalidPartOrder") => Kind::MultipartInvalidState,
+        (500..=599, _) => Kind::ProviderUnavailable,
         _ => Kind::Other,
     };
     let mut err = Error::new(
@@ -755,7 +821,11 @@ impl Driver for S3Driver {
             "x-amz-copy-source".into(),
             format!("/{}/{}", self.cfg.bucket, vsrc.escape_url_path()),
         );
-        let _ = self
+        // S3/R2/B2 reject self-copy unless metadata directive is REPLACE (Go `driver.go:873-875`).
+        if vsrc == vdst {
+            hdrs.insert("x-amz-metadata-directive".into(), "REPLACE".into());
+        }
+        let resp = self
             .send_signed(
                 ("copy", vdst.as_str()),
                 Method::PUT,
@@ -765,6 +835,10 @@ impl Driver for S3Driver {
                 Vec::new(),
             )
             .await?;
+        let body = resp.text().await.unwrap_or_default();
+        if let Some(err) = check_xml_200_error(&body) {
+            return Err(self.err("copy", vdst.as_str(), err));
+        }
         Ok(())
     }
 
@@ -841,13 +915,18 @@ impl Driver for S3Driver {
         let expiry = opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY);
         let now = Utc::now();
         let (host, path) = self.endpoint_for(Some(vkey.as_str()));
-        let mut extra_q = Vec::new();
+        let mut extra_q: Vec<(String, String)> = opts
+            .query_params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
         if !opts.content_disposition.is_empty() {
             extra_q.push((
                 "response-content-disposition".into(),
                 opts.content_disposition.clone(),
             ));
         }
+        let empty_hdrs = BTreeMap::new();
         let url = presign_url(
             &self.creds,
             &PresignRequest {
@@ -857,6 +936,7 @@ impl Driver for S3Driver {
                 method: "GET",
                 expiry,
                 extra_query: &extra_q,
+                signed_headers: &empty_hdrs,
                 now,
             },
         )?;
@@ -866,6 +946,7 @@ impl Driver for S3Driver {
             url,
             method: "GET".into(),
             expires_at,
+            signed_headers: BTreeMap::new(),
         })
     }
 
@@ -874,6 +955,21 @@ impl Driver for S3Driver {
         let expiry = opts.expiry.unwrap_or(DEFAULT_PRESIGN_EXPIRY);
         let now = Utc::now();
         let (host, path) = self.endpoint_for(Some(vkey.as_str()));
+        let extra_q: Vec<(String, String)> = opts
+            .query_params
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let mut signed_hdrs = BTreeMap::new();
+        if !opts.content_type.is_empty() {
+            signed_hdrs.insert("content-type".into(), opts.content_type.clone());
+        }
+        if !opts.content_disposition.is_empty() {
+            signed_hdrs.insert(
+                "content-disposition".into(),
+                opts.content_disposition.clone(),
+            );
+        }
         let url = presign_url(
             &self.creds,
             &PresignRequest {
@@ -882,7 +978,8 @@ impl Driver for S3Driver {
                 path: &path,
                 method: "PUT",
                 expiry,
-                extra_query: &[],
+                extra_query: &extra_q,
+                signed_headers: &signed_hdrs,
                 now,
             },
         )?;
@@ -892,6 +989,7 @@ impl Driver for S3Driver {
             url,
             method: "PUT".into(),
             expires_at,
+            signed_headers: signed_hdrs,
         })
     }
 
@@ -923,8 +1021,22 @@ impl Driver for S3Driver {
             "application/octet-stream".into()
         };
         hdrs.insert("content-type".into(), ct);
-        for (k, v) in &opts.metadata {
+        let meta = if opts.metadata.is_empty() {
+            &obj.metadata
+        } else {
+            &opts.metadata
+        };
+        for (k, v) in meta {
             hdrs.insert(format!("x-amz-meta-{}", k.to_ascii_lowercase()), v.clone());
+        }
+        if !opts.cache_control.is_empty() {
+            hdrs.insert("cache-control".into(), opts.cache_control.clone());
+        }
+        if !opts.content_disposition.is_empty() {
+            hdrs.insert(
+                "content-disposition".into(),
+                opts.content_disposition.clone(),
+            );
         }
         let resp = self
             .send_signed(
@@ -1026,6 +1138,9 @@ impl Driver for S3Driver {
             )
             .await?;
         let text = resp.text().await.unwrap_or_default();
+        if let Some(err) = check_xml_200_error(&text) {
+            return Err(self.err("complete_multipart", vkey.as_str(), err));
+        }
         let etag = parse_xml(&text)
             .ok()
             .and_then(|r| r.child_text("ETag").map(str::to_owned))
@@ -1070,43 +1185,61 @@ impl Driver for S3Driver {
         if upload_id.is_empty() {
             return Err(self.err("list_parts", vkey.as_str(), Kind::InvalidId));
         }
-        let resp = self
-            .send_signed(
-                ("list_parts", vkey.as_str()),
-                Method::GET,
-                Some(vkey.as_str()),
-                &[("uploadId".into(), upload_id.to_owned())],
-                &BTreeMap::new(),
-                Vec::new(),
-            )
-            .await?;
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| self.err("list_parts", vkey.as_str(), Error::new(Kind::Other, e.to_string())))?;
-        let root = parse_xml(&text)?;
         let mut out = Vec::new();
-        for p in root.children_named("Part") {
-            let part_number = p
-                .child_text("PartNumber")
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(0);
-            let etag = p.child_text("ETag").unwrap_or("").to_owned();
-            let size = p
-                .child_text("Size")
-                .and_then(|s| s.parse::<i64>().ok())
-                .unwrap_or(0);
-            out.push(CompletedPart {
-                part_number,
-                etag,
-                size,
-            });
+        let mut marker = String::new();
+        loop {
+            let mut query = vec![("uploadId".into(), upload_id.to_owned())];
+            if !marker.is_empty() {
+                query.push(("part-number-marker".into(), marker.clone()));
+            }
+            let resp = self
+                .send_signed(
+                    ("list_parts", vkey.as_str()),
+                    Method::GET,
+                    Some(vkey.as_str()),
+                    &query,
+                    &BTreeMap::new(),
+                    Vec::new(),
+                )
+                .await?;
+            let text = resp.text().await.map_err(|e| {
+                self.err("list_parts", vkey.as_str(), Error::new(Kind::Other, e.to_string()))
+            })?;
+            let root = parse_xml(&text)?;
+            for p in root.children_named("Part") {
+                let part_number = p
+                    .child_text("PartNumber")
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(0);
+                let etag = p.child_text("ETag").unwrap_or("").to_owned();
+                let size = p
+                    .child_text("Size")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .unwrap_or(0);
+                out.push(CompletedPart {
+                    part_number,
+                    etag,
+                    size,
+                });
+            }
+            if root.child_text("IsTruncated") != Some("true") {
+                break;
+            }
+            let next = root
+                .child_text("NextPartNumberMarker")
+                .unwrap_or("")
+                .to_owned();
+            if next.is_empty() || next == marker {
+                break;
+            }
+            marker = next;
         }
         out.sort_by_key(|p| p.part_number);
         Ok(out)
     }
 
     async fn close(&self) -> Result<()> {
+        self.limiter.close();
         Ok(())
     }
 
@@ -1118,42 +1251,77 @@ impl Driver for S3Driver {
 #[async_trait]
 impl PermanentDeleter for S3Driver {
     async fn permanent_delete(&self, key: &str) -> Result<()> {
+        use std::sync::atomic::Ordering;
         let vkey = ValidatedKey::parse(key)?;
-        let versions = self.list_versions_for_key(vkey.as_str()).await?;
+        if self.versioning_unsupported.load(Ordering::Relaxed) {
+            return self.delete(vkey.as_str()).await;
+        }
+        let versions = match self.list_versions_for_key(vkey.as_str()).await {
+            Ok(vs) => vs,
+            Err(e)
+                if e.is(Kind::UnsupportedOperation) || e.is(Kind::PermissionDenied) =>
+            {
+                // Fallback for R2 / non-versioned buckets (matching Go `driver.go:402-437`).
+                self.versioning_unsupported.store(true, Ordering::Relaxed);
+                return self.delete(vkey.as_str()).await;
+            }
+            Err(e) => return Err(e),
+        };
         if versions.is_empty() {
             return self.delete(vkey.as_str()).await;
         }
-        let (_, kerrs) = self.delete_objects_xml(&versions).await?;
-        if !kerrs.is_empty() {
+        let mut all_errs = Vec::new();
+        for chunk in versions.chunks(1000) {
+            let (_, kerrs) = self.delete_objects_xml(chunk).await?;
+            all_errs.extend(kerrs);
+        }
+        if !all_errs.is_empty() {
             return Err(self.err(
                 "permanent_delete",
                 vkey.as_str(),
-                Error::new(Kind::Other, kerrs.join("; ")),
+                Error::new(Kind::Other, all_errs.join("; ")),
             ));
         }
         Ok(())
     }
 
     async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
+        use std::collections::HashSet;
+        use std::sync::atomic::Ordering;
         if keys.is_empty() {
             return BatchDeleteOutcome::ok(Vec::new());
         }
+        if self.versioning_unsupported.load(Ordering::Relaxed) {
+            return self.delete_batch(keys).await;
+        }
         let mut all_versions = Vec::new();
         let mut validated = Vec::with_capacity(keys.len());
+        let mut seen = HashSet::with_capacity(keys.len());
         let mut errs = Vec::new();
         for k in keys {
             match ValidatedKey::parse(k) {
-                Ok(vk) => match self.list_versions_for_key(vk.as_str()).await {
-                    Ok(vs) => {
-                        if vs.is_empty() {
-                            all_versions.push((vk.as_str().to_owned(), None));
-                        } else {
-                            all_versions.extend(vs);
-                        }
-                        validated.push(vk.into_inner());
+                Ok(vk) => {
+                    if !seen.insert(vk.as_str().to_owned()) {
+                        continue;
                     }
-                    Err(e) => errs.push(format!("{k}: {e}")),
-                },
+                    match self.list_versions_for_key(vk.as_str()).await {
+                        Ok(vs) => {
+                            if vs.is_empty() {
+                                all_versions.push((vk.as_str().to_owned(), None));
+                            } else {
+                                all_versions.extend(vs);
+                            }
+                            validated.push(vk.into_inner());
+                        }
+                        Err(e)
+                            if e.is(Kind::UnsupportedOperation) || e.is(Kind::PermissionDenied) =>
+                        {
+                            self.versioning_unsupported.store(true, Ordering::Relaxed);
+                            return self.delete_batch(keys).await;
+                        }
+                        Err(e) => errs.push(format!("{k}: {e}")),
+                    }
+                }
                 Err(e) => errs.push(format!("{k}: {e}")),
             }
         }

@@ -85,7 +85,7 @@ impl PostgresRegistry {
             original_filename: row
                 .try_get("original_filename")
                 .map_err(|e| Self::map_err("scan", e))?,
-            visibility: Visibility::parse(&vis_str).unwrap_or(Visibility::Public),
+            visibility: Visibility::parse(&vis_str).unwrap_or(Visibility::Private),
             status: LifecycleState::parse(&status_str).unwrap_or(LifecycleState::Pending),
             metadata,
             retention_until: row

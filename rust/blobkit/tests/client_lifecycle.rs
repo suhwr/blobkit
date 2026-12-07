@@ -406,6 +406,7 @@ async fn multipart_session_and_sweeper_with_raii_lease_and_bucket() {
         SweeperConfig {
             soft_delete_ttl: Some(Duration::from_secs(1)),
             aborted_ttl: Some(Duration::from_secs(1)),
+            multipart_stale_ttl: Duration::from_secs(1),
             locker: Some(Arc::new(TestLocker(Arc::clone(&releases)))),
             ..SweeperConfig::default()
         },

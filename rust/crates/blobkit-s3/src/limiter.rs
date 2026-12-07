@@ -11,7 +11,7 @@ pub const DEFAULT_GLOBAL_MEMORY_LIMIT: usize = 64 * 1024 * 1024;
 /// RAII memory reservation; releases bytes back to [`MemoryLimiter`] automatically on drop.
 #[derive(Debug)]
 pub struct MemoryPermit {
-    _permit: OwnedSemaphorePermit,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Enforces a process-wide memory ceiling (in KiB units) across concurrent streams.
@@ -41,8 +41,47 @@ impl MemoryLimiter {
         (self.max_kib as usize).saturating_mul(1024)
     }
 
+    /// Returns bytes currently reserved from this limiter (Go `MemoryLimiter.Allocated`).
+    #[must_use]
+    pub fn allocated(&self) -> usize {
+        let avail = self.sem.available_permits();
+        (self.max_kib as usize)
+            .saturating_sub(avail)
+            .saturating_mul(1024)
+    }
+
+    /// Closes the limiter so pending/future acquisitions fail immediately (Go `MemoryLimiter.Close`).
+    pub fn close(&self) {
+        self.sem.close();
+    }
+
+    /// Non-blocking budget acquisition (Go `MemoryLimiter.TryAcquire`).
+    pub fn try_acquire(&self, bytes: usize) -> Result<Option<MemoryPermit>> {
+        if bytes == 0 {
+            return Ok(Some(MemoryPermit { _permit: None }));
+        }
+        let needed = u32::try_from(bytes.div_ceil(1024))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        if needed > self.max_kib {
+            return Err(Error::from(Kind::MemoryBudgetExceeded));
+        }
+        match Arc::clone(&self.sem).try_acquire_many_owned(needed) {
+            Ok(permit) => Ok(Some(MemoryPermit {
+                _permit: Some(permit),
+            })),
+            Err(tokio::sync::TryAcquireError::NoPermits) => Ok(None),
+            Err(tokio::sync::TryAcquireError::Closed) => {
+                Err(Error::from(Kind::MemoryBudgetExceeded))
+            }
+        }
+    }
+
     /// Acquires `bytes` from the global memory budget, waiting asynchronously if necessary.
     pub async fn acquire(&self, bytes: usize) -> Result<MemoryPermit> {
+        if bytes == 0 {
+            return Ok(MemoryPermit { _permit: None });
+        }
         let needed = u32::try_from(bytes.div_ceil(1024))
             .unwrap_or(u32::MAX)
             .max(1);
@@ -53,6 +92,8 @@ impl MemoryLimiter {
             .acquire_many_owned(needed)
             .await
             .map_err(|_| Error::from(Kind::MemoryBudgetExceeded))?;
-        Ok(MemoryPermit { _permit: permit })
+        Ok(MemoryPermit {
+            _permit: Some(permit),
+        })
     }
 }

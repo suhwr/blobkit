@@ -22,38 +22,128 @@ use crate::router::RouteContext;
 use crate::seeker::RangeSeeker;
 use crate::types::ExpectedSize;
 
+/// Normalizes a client lookup target (matching Go `blobkit.go:1385-1399`): trims whitespace,
+/// strips `"blobkit:"` (but NOT `"blobkit://"`), and strips leading `'/'`.
+pub(crate) fn normalize_target(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    let without_scheme = if let Some(rest) = trimmed.strip_prefix("blobkit:") {
+        if rest.starts_with("//") {
+            trimmed
+        } else {
+            rest.trim()
+        }
+    } else {
+        trimmed
+    };
+    without_scheme.trim_start_matches('/')
+}
+
+fn looks_like_uuid(s: &str) -> bool {
+    uuid::Uuid::parse_str(s).is_ok()
+}
+
 impl Client {
-    /// Resolves either a logical `ObjectID` or a physical storage key into a [`ResolvedTarget`].
+    /// Resolves either a logical `ObjectID` (with optional `blobkit:` prefix) or a physical
+    /// storage key into a [`ResolvedTarget`].
     ///
-    /// Rejects uncommitted or soft-deleted records with [`Kind::ObjectNotFound`].
+    /// Uses epoch-fenced L1 cache and singleflight when a registry is attached, rejects
+    /// uncommitted or soft-deleted records with [`Kind::ObjectNotFound`], and falls back to raw
+    /// physical key for non-UUID misses (matching Go `blobkit.go:1385-1526`).
     pub(crate) async fn resolve_target(&self, id_or_key: &str) -> Result<ResolvedTarget> {
+        let normalized = normalize_target(id_or_key);
+        if normalized.is_empty() {
+            return Err(Kind::InvalidKey.into());
+        }
         let Some(reg) = &self.registry else {
             return Ok(ResolvedTarget {
                 object_id: String::new(),
-                key: id_or_key.to_owned(),
+                key: normalized.to_owned(),
                 provider: String::new(),
                 record: None,
             });
         };
 
+        if let Some(cache) = &self.cache {
+            if let Some(hit) = cache.get(normalized) {
+                let rec = Record {
+                    object_id: hit.id.clone(),
+                    namespace: hit.namespace.clone(),
+                    owner_id: hit.owner_id.clone(),
+                    key: hit.key.clone(),
+                    bucket: hit.bucket.clone(),
+                    provider: hit.provider.clone(),
+                    mime_type: hit.content_type.clone(),
+                    size: hit.size,
+                    checksum_sha256: hit.checksum_sha256.clone(),
+                    etag: hit.etag.clone(),
+                    original_filename: hit.original_filename.clone(),
+                    visibility: hit.visibility,
+                    status: hit.status,
+                    metadata: hit.metadata.clone(),
+                    retention_until: hit.retention_until,
+                    expires_at: hit.expires_at,
+                    legal_hold: hit.legal_hold,
+                    client_checksum: hit.client_checksum.clone(),
+                    created_at: hit.created_at.unwrap_or_else(Utc::now),
+                    updated_at: hit.updated_at.unwrap_or_else(Utc::now),
+                    deleted_at: hit.deleted_at,
+                };
+                return Ok(ResolvedTarget {
+                    object_id: hit.id,
+                    key: hit.key,
+                    provider: hit.provider,
+                    record: Some(rec),
+                });
+            }
+            if cache.is_negative(normalized) {
+                return Err(Kind::ObjectNotFound.into());
+            }
+        }
+
         let reg = Arc::clone(reg);
-        let lookup = id_or_key.to_owned();
+        let cache = self.cache.clone();
+        let neg_ttl = self.negative_cache_ttl;
+        let lookup = normalized.to_owned();
         self.resolve_sf
             .run(lookup.clone(), async move {
-                let rec = match reg.get_by_id(&lookup).await {
-                    Ok(r) => r,
-                    Err(e) if is_not_found(&e) => reg.get_by_key(&lookup).await?,
-                    Err(e) => return Err(e),
+                let read_epoch = cache.as_ref().map(|c| c.snapshot_epoch()).unwrap_or(0);
+                let rec_res = match reg.get_by_id(&lookup).await {
+                    Ok(r) => Ok(r),
+                    Err(e) if is_not_found(&e) => reg.get_by_key(&lookup).await,
+                    Err(e) => Err(e),
                 };
-                if !rec.status.is_readable() {
-                    return Err(Kind::ObjectNotFound.into());
+                match rec_res {
+                    Ok(rec) => {
+                        if !rec.status.is_readable() {
+                            if let Some(c) = &cache {
+                                c.set_negative_if_fresh(read_epoch, &lookup, neg_ttl);
+                            }
+                            return Err(Kind::ObjectNotFound.into());
+                        }
+                        Ok(ResolvedTarget {
+                            object_id: rec.object_id.clone(),
+                            key: rec.key.clone(),
+                            provider: rec.provider.clone(),
+                            record: Some(rec),
+                        })
+                    }
+                    Err(e) if is_not_found(&e) => {
+                        // Go `blobkit.go:1471-1478`: if not a UUID, fall back to raw physical key.
+                        if !looks_like_uuid(&lookup) {
+                            return Ok(ResolvedTarget {
+                                object_id: String::new(),
+                                key: lookup,
+                                provider: String::new(),
+                                record: None,
+                            });
+                        }
+                        if let Some(c) = &cache {
+                            c.set_negative_if_fresh(read_epoch, &lookup, neg_ttl);
+                        }
+                        Err(e)
+                    }
+                    Err(e) => Err(e),
                 }
-                Ok(ResolvedTarget {
-                    object_id: rec.object_id.clone(),
-                    key: rec.key.clone(),
-                    provider: rec.provider.clone(),
-                    record: Some(rec),
-                })
             })
             .await
     }
@@ -63,14 +153,15 @@ impl Client {
     pub async fn head(&self, id_or_key: &str) -> Result<Object> {
         let started = Instant::now();
         self.observer.on_operation_start(Operation::Head, id_or_key);
+        let normalized = normalize_target(id_or_key);
 
         if let Some(cache) = &self.cache {
-            if let Some(hit) = cache.get(id_or_key) {
+            if let Some(hit) = cache.get(normalized) {
                 self.observer
                     .on_operation_end(Operation::Head, id_or_key, started.elapsed(), None);
                 return Ok(hit);
             }
-            if cache.is_negative(id_or_key) {
+            if cache.is_negative(normalized) {
                 let err = Error::from(Kind::ObjectNotFound);
                 self.observer.on_operation_end(
                     Operation::Head,
@@ -87,7 +178,7 @@ impl Client {
         let cache = self.cache.clone();
         let cache_ttl = self.cache_ttl;
         let neg_ttl = self.negative_cache_ttl;
-        let lookup = id_or_key.to_owned();
+        let lookup = normalized.to_owned();
 
         let res = self
             .head_sf
@@ -111,6 +202,9 @@ impl Client {
                             }
                             (rec.key.clone(), rec.provider.clone(), Some(rec.to_object()))
                         }
+                        Err(e) if is_not_found(&e) && !looks_like_uuid(&lookup) => {
+                            (lookup.clone(), String::new(), None)
+                        }
                         Err(e) => {
                             if is_not_found(&e)
                                 && let Some(c) = &cache
@@ -127,7 +221,10 @@ impl Client {
                 let driver = router.select(&RouteContext {
                     op: Operation::Head,
                     key: key.clone(),
-                    namespace: String::new(),
+                    namespace: reg_obj
+                        .as_ref()
+                        .map(|r| r.namespace.clone())
+                        .unwrap_or_default(),
                     forced_provider: provider,
                 })?;
                 let drv_name = driver.name().to_owned();
@@ -142,6 +239,9 @@ impl Client {
                             && let Some(c) = &cache
                         {
                             c.set_negative_if_fresh(read_epoch, &lookup, neg_ttl);
+                            if key != lookup {
+                                c.set_negative_if_fresh(read_epoch, &key, neg_ttl);
+                            }
                         }
                         return Err(e);
                     }
@@ -157,12 +257,12 @@ impl Client {
                     obj.retention_until = ro.retention_until;
                     obj.expires_at = ro.expires_at;
                     obj.legal_hold = ro.legal_hold;
+                    obj.deleted_at = ro.deleted_at;
                     if obj.checksum_sha256.is_empty() {
                         obj.checksum_sha256 = ro.checksum_sha256;
                     }
-                    if obj.metadata.is_empty() {
-                        obj.metadata = ro.metadata;
-                    }
+                    // Registry metadata is authoritative (Go `blobkit.go:523,584`).
+                    obj.metadata = ro.metadata;
                 }
 
                 if let Some(c) = &cache {
@@ -281,10 +381,20 @@ impl Client {
         let driver = self.router.select(&RouteContext {
             op: Operation::List,
             key: opts.prefix.clone(),
-            namespace: String::new(),
+            namespace: opts.prefix.clone(),
             forced_provider: String::new(),
         })?;
-        driver.list(opts).await
+        let drv_name = driver.name().to_owned();
+        match driver.list(opts).await {
+            Ok(res) => {
+                self.router.report_success(&drv_name);
+                Ok(res)
+            }
+            Err(e) => {
+                self.router.report_failure(&drv_name, &e);
+                Err(e)
+            }
+        }
     }
 
     /// Queries metadata records from the attached [`MetadataStore`].

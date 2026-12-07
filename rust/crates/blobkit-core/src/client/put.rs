@@ -12,14 +12,14 @@ use tokio::io::AsyncReadExt;
 use crate::cache::EpochFencedCache;
 use crate::client::Client;
 use crate::driver::Driver;
-use crate::error::{Error, Kind, Result};
+use crate::error::{Error, Kind, Result, is_not_found};
 use crate::key::ValidatedKey;
-use crate::keygen::{KeyInput, new_object_id};
+use crate::keygen::{KeyInput, new_object_id, normalize_extension};
 use crate::mime::sniff_body;
 use crate::object::{Body, GetOptions, LifecycleState, Object, PutOptions, body};
 use crate::observer::Operation;
 use crate::pipeline::{InspectOptions, InspectingBody};
-use crate::policy::{ValidationInput, sanitize_filename};
+use crate::policy::{ValidationInput, sanitize_filename, sanitize_header};
 use crate::registry::{MetadataStore, Record};
 use crate::router::RouteContext;
 use crate::types::ExpectedSize;
@@ -31,11 +31,20 @@ use crate::types::ExpectedSize;
 /// leaked physical blob, marks the `Pending` registry row `Aborted`, and evicts cache entries.
 struct PendingPutGuard {
     armed: bool,
+    preexisted: bool,
     driver: Arc<dyn Driver>,
     registry: Option<Arc<dyn MetadataStore>>,
     cache: Option<Arc<EpochFencedCache>>,
     object_id: String,
     key: String,
+}
+
+async fn permanent_delete_key(driver: &Arc<dyn Driver>, key: &str) {
+    if let Some(pd) = driver.permanent_deleter() {
+        let _ = pd.permanent_delete(key).await;
+    } else {
+        let _ = driver.delete(key).await;
+    }
 }
 
 impl PendingPutGuard {
@@ -45,9 +54,11 @@ impl PendingPutGuard {
         cache: Option<Arc<EpochFencedCache>>,
         object_id: String,
         key: String,
+        preexisted: bool,
     ) -> Self {
         Self {
             armed: true,
+            preexisted,
             driver,
             registry,
             cache,
@@ -60,9 +71,29 @@ impl PendingPutGuard {
         self.armed = false;
     }
 
+    /// Rollback after a failed `driver.put` (only aborts registry if key preexisted; never
+    /// destroys a pre-existing blob on failed overwrite, matching Go `blobkit.go:343-346`).
+    async fn rollback_driver_error(&mut self) {
+        self.armed = false;
+        if !self.preexisted {
+            permanent_delete_key(&self.driver, &self.key).await;
+        }
+        if let Some(reg) = &self.registry {
+            let _ = reg
+                .update_status(&self.object_id, LifecycleState::Aborted)
+                .await;
+        }
+        if let Some(cache) = &self.cache {
+            cache.evict(&[&self.object_id, &self.key]);
+        }
+    }
+
+    /// Rollback after `driver.put` succeeded (e.g. checksum/integrity/commit failure).
     async fn rollback_now(&mut self) {
         self.armed = false;
-        let _ = self.driver.delete(&self.key).await;
+        if !self.preexisted {
+            permanent_delete_key(&self.driver, &self.key).await;
+        }
         if let Some(reg) = &self.registry {
             let _ = reg
                 .update_status(&self.object_id, LifecycleState::Aborted)
@@ -84,12 +115,15 @@ impl Drop for PendingPutGuard {
         let cache = self.cache.clone();
         let object_id = std::mem::take(&mut self.object_id);
         let key = std::mem::take(&mut self.key);
+        let preexisted = self.preexisted;
         if let Some(c) = &cache {
             c.evict(&[&object_id, &key]);
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                let _ = driver.delete(&key).await;
+                if !preexisted {
+                    permanent_delete_key(&driver, &key).await;
+                }
                 if let Some(reg) = registry {
                     let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
                 }
@@ -198,9 +232,15 @@ impl Client {
         // 1. Validate declared size upfront
         let expected_size = ExpectedSize::from_put_options(opts)?;
 
-        // 2. Sanitize presentation filename (preserve original for policy validation first)
+        // 2. Sanitize presentation filename and HTTP headers (CRLF/NUL injection defense)
         let raw_filename = opts.filename.clone();
         let clean_filename = sanitize_filename(&raw_filename);
+        if !opts.content_disposition.is_empty() {
+            opts.content_disposition = sanitize_header(&opts.content_disposition);
+        }
+        if !opts.cache_control.is_empty() {
+            opts.cache_control = sanitize_header(&opts.cache_control);
+        }
 
         // 3. Sniff MIME type from up to 512 bytes without buffering the full payload
         let (sniffed_body, detected_mime) =
@@ -226,24 +266,74 @@ impl Client {
             None
         };
 
-        // 5. Assign logical UUIDv7 ObjectID and validated physical storage key
-        let object_id = if opts.id.trim().is_empty() {
-            new_object_id()
+        // 5. Assign logical UUIDv7 ObjectID and validated physical storage key,
+        //    checking overwrite locks & key-ownership collisions (Go `blobkit.go:203-277`).
+        let now = Utc::now();
+        let mut preexisted = false;
+        let explicit_id = !opts.id.trim().is_empty();
+        let mut object_id = if explicit_id {
+            opts.id.trim().to_owned()
         } else {
-            opts.id.clone()
+            new_object_id()
         };
+
+        if explicit_id
+            && let Some(reg) = &self.registry
+        {
+            match reg.get_by_id(&object_id).await {
+                Ok(existing) => {
+                    if existing.is_locked(now) {
+                        return Err(Kind::ObjectLocked.into());
+                    }
+                    preexisted = true;
+                }
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
+
         let vkey = if opts.key.trim().is_empty() {
             self.key_gen.generate(&KeyInput {
                 id: object_id.clone(),
                 namespace: opts.namespace.clone(),
                 filename: clean_filename.clone(),
-                ext: String::new(),
+                ext: normalize_extension(&clean_filename, ""),
                 created_at: None,
             })?
         } else {
             ValidatedKey::parse(opts.key.trim())?
         };
         opts.key = vkey.as_str().to_owned();
+
+        if let Some(reg) = &self.registry {
+            match reg.get_by_key(vkey.as_str()).await {
+                Ok(existing_by_key) => {
+                    if existing_by_key.is_locked(now) {
+                        return Err(Kind::ObjectLocked.into());
+                    }
+                    if explicit_id && existing_by_key.object_id != object_id {
+                        return Err(Error::wrap(
+                            "put_collision",
+                            vkey.as_str(),
+                            &existing_by_key.provider,
+                            Error::new(
+                                Kind::Other,
+                                format!(
+                                    "key already owned by object {}",
+                                    existing_by_key.object_id
+                                ),
+                            ),
+                        ));
+                    }
+                    if !explicit_id {
+                        object_id = existing_by_key.object_id;
+                    }
+                    preexisted = true;
+                }
+                Err(e) if is_not_found(&e) => {}
+                Err(e) => return Err(e),
+            }
+        }
 
         // 6. Select storage driver via Router
         let driver = self.router.select(&RouteContext {
@@ -255,7 +345,6 @@ impl Client {
         let provider_name = driver.name().to_owned();
 
         let visibility = opts.visibility.unwrap_or(self.default_visibility);
-        let now = Utc::now();
 
         // 7. Phase 1 of 2-phase commit: persist Pending record in registry
         if let Some(reg) = &self.registry {
@@ -292,6 +381,7 @@ impl Client {
             self.cache.clone(),
             object_id.clone(),
             vkey.as_str().to_owned(),
+            preexisted,
         );
 
         // 8. Wrap stream in single-pass InspectingBody (exact size + max size + SHA-256 + checksum)
@@ -338,7 +428,7 @@ impl Client {
             }
             Err(err) => {
                 self.router.report_failure(&provider_name, &err);
-                rollback_guard.rollback_now().await;
+                rollback_guard.rollback_driver_error().await;
                 return Err(err);
             }
         };

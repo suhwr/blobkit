@@ -4,8 +4,6 @@
 //! from magic signatures with extension fallback, and chains the peeked bytes back onto the
 //! stream so zero bytes are lost and full payloads are never buffered into RAM.
 
-use std::path::Path;
-
 use tokio::io::AsyncReadExt;
 
 use crate::error::Result;
@@ -26,7 +24,7 @@ pub async fn sniff_body(
 ) -> Result<(Body, String)> {
     let trimmed_hint = hint_mime.trim();
     if !trimmed_hint.is_empty() && !trimmed_hint.eq_ignore_ascii_case("application/octet-stream") {
-        return Ok((body, clean_mime(trimmed_hint)));
+        return Ok((body, trimmed_hint.to_owned()));
     }
 
     let mut buf = vec![0u8; SNIFF_SIZE];
@@ -81,6 +79,10 @@ fn detect_magic_signature(sample: &[u8]) -> Option<&'static str> {
     if sample.get(0..4) == Some(b"RIFF") && sample.get(8..12) == Some(b"WAVE") {
         return Some("audio/wav");
     }
+    // AVI: RIFF ???? AVI
+    if sample.get(0..4) == Some(b"RIFF") && sample.get(8..12) == Some(b"AVI ") {
+        return Some("video/avi");
+    }
     // PNG
     if sample.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
@@ -92,6 +94,18 @@ fn detect_magic_signature(sample: &[u8]) -> Option<&'static str> {
     // GIF
     if sample.starts_with(b"GIF87a") || sample.starts_with(b"GIF89a") {
         return Some("image/gif");
+    }
+    // BMP
+    if sample.starts_with(b"BM") {
+        return Some("image/bmp");
+    }
+    // ICO
+    if sample.starts_with(&[0x00, 0x00, 0x01, 0x00]) {
+        return Some("image/x-icon");
+    }
+    // WebM / EBML
+    if sample.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+        return Some("video/webm");
     }
     // PDF
     if sample.starts_with(b"%PDF-") {
@@ -105,10 +119,16 @@ fn detect_magic_signature(sample: &[u8]) -> Option<&'static str> {
     if sample.get(4..8) == Some(b"ftyp") {
         return Some("video/mp4");
     }
-    // MP3 (ID3 tag or MPEG frame sync)
+    // UTF-16 BOMs must NOT be misclassified as MP3 sync bytes (0xFF 0xFE).
+    if sample.starts_with(&[0xFF, 0xFE]) || sample.starts_with(&[0xFE, 0xFF]) {
+        return None;
+    }
+    // MP3 (ID3 tag or valid MPEG audio frame sync: 11 sync bits + non-reserved layer bits)
     if sample.starts_with(b"ID3")
         || (sample.first() == Some(&0xFF)
-            && sample.get(1).is_some_and(|b| (b & 0xE0) == 0xE0))
+            && sample
+                .get(1)
+                .is_some_and(|b| (b & 0xE0) == 0xE0 && (b & 0x06) != 0 && *b != 0xFF))
     {
         return Some("audio/mpeg");
     }
@@ -142,13 +162,28 @@ fn detect_magic_signature(sample: &[u8]) -> Option<&'static str> {
         return None;
     }
 
-    // HTML detection (case-insensitive prefix)
-    if starts_with_ignore_ascii_case(trimmed, b"<!doctype html")
-        || starts_with_ignore_ascii_case(trimmed, b"<html")
-        || starts_with_ignore_ascii_case(trimmed, b"<head")
-        || starts_with_ignore_ascii_case(trimmed, b"<script")
-        || starts_with_ignore_ascii_case(trimmed, b"<body")
-    {
+    // HTML detection (Go `http.DetectContentType` tag list with tag-terminating delimiter so
+    // `<header>` is not misclassified as `<head>`).
+    let html_tags: &[&[u8]] = &[
+        b"<!doctype html",
+        b"<html",
+        b"<head",
+        b"<script",
+        b"<iframe",
+        b"<h1",
+        b"<div",
+        b"<font",
+        b"<table",
+        b"<a",
+        b"<style",
+        b"<title",
+        b"<b",
+        b"<body",
+        b"<br",
+        b"<p",
+        b"<!--",
+    ];
+    if html_tags.iter().any(|tag| starts_with_html_tag(trimmed, tag)) {
         return Some("text/html");
     }
 
@@ -175,9 +210,11 @@ fn detect_magic_signature(sample: &[u8]) -> Option<&'static str> {
 }
 
 fn extension_mime(filename: &str) -> Option<String> {
-    let ext = Path::new(filename)
-        .extension()
-        .map(|e| e.to_string_lossy().to_ascii_lowercase())?;
+    let ext_with_dot = crate::keygen::go_filepath_ext(filename);
+    let ext = ext_with_dot.strip_prefix('.')?.to_ascii_lowercase();
+    if ext.is_empty() {
+        return None;
+    }
     let custom = match ext.as_str() {
         "webp" => Some("image/webp"),
         "json" => Some("application/json"),
@@ -220,6 +257,20 @@ fn trim_ascii_whitespace(mut s: &[u8]) -> &[u8] {
     s
 }
 
+fn starts_with_html_tag(haystack: &[u8], tag: &[u8]) -> bool {
+    if !starts_with_ignore_ascii_case(haystack, tag) {
+        return false;
+    }
+    if tag == b"<!--" {
+        return true;
+    }
+    // Tag-terminating byte per WHATWG MIME sniffing / Go `net/http`: space, tab, CR, LF, or `>`.
+    matches!(
+        haystack.get(tag.len()),
+        Some(b' ' | b'>' | b'\t' | b'\r' | b'\n')
+    )
+}
+
 fn starts_with_ignore_ascii_case(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .get(..needle.len())
@@ -234,10 +285,11 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn is_probable_utf8_text(sample: &[u8]) -> bool {
-    // Reject NUL and non-whitespace control characters.
-    !sample
-        .iter()
-        .any(|&b| b == 0 || (b < 0x20 && !matches!(b, b'\t' | b'\n' | b'\r')))
+    // Match Go `net/http.isBinaryByte`: reject NUL, non-text C0 controls (allowing TAB, LF, FF,
+    // CR, ESC), and DEL (0x7F).
+    !sample.iter().any(|&b| {
+        matches!(b, 0x00..=0x08 | 0x0B | 0x0E..=0x1A | 0x1C..=0x1F | 0x7F)
+    })
 }
 
 #[cfg(test)]

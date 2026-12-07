@@ -229,7 +229,10 @@ impl AzureDriver {
             }
             _ => None,
         };
-        let mut http_builder = reqwest::Client::builder().timeout(cfg.request_timeout);
+        let mut http_builder = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .pool_idle_timeout(Duration::from_secs(90))
+            .tcp_keepalive(Duration::from_secs(30));
         if endpoint.contains("127.0.0.1")
             || endpoint.contains("localhost")
             || endpoint.contains("[::1]")
@@ -338,9 +341,24 @@ impl AzureDriver {
                 canon_hdrs.push('\n');
             }
         }
+        // URL-encode blob key & preserve any custom endpoint path prefix (e.g. Azurite)
+        // matching Go `provider/azure/auth.go:103-112`.
+        let ep_prefix = reqwest::Url::parse(&self.endpoint)
+            .ok()
+            .map(|u| u.path().trim_end_matches('/').to_owned())
+            .unwrap_or_default();
+        let acct_prefix = if ep_prefix.is_empty() || ep_prefix == "/" {
+            format!("/{}", self.cfg.account_name)
+        } else {
+            ep_prefix
+        };
         let mut canon_res = match key {
-            Some(k) => format!("/{}/{}/{}", self.cfg.account_name, self.cfg.container, k),
-            None => format!("/{}/{}", self.cfg.account_name, self.cfg.container),
+            Some(k) => format!(
+                "{acct_prefix}/{}/{}",
+                self.cfg.container,
+                blobkit_core::escape_url_path(k)
+            ),
+            None => format!("{acct_prefix}/{}", self.cfg.container),
         };
         let mut q_sorted: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (k, v) in query {
@@ -379,21 +397,27 @@ impl AzureDriver {
             httpdate::fmt_http_date(std::time::SystemTime::now()),
         );
         headers.insert("x-ms-version".into(), self.cfg.api_version.clone());
-        if let Some(auth) = self.sign_shared_key(method.as_str(), blob_key, query, &headers, body.len())? {
-            headers.insert("authorization".into(), auth);
-        } else if let Some(tok) = &self.cfg.bearer_token
-            && !tok.is_empty()
-        {
-            headers.insert(
-                "authorization".into(),
-                format!("Bearer {}", tok.expose_secret()),
-            );
-        } else if let Some(msi) = &self.msi {
-            let tok = msi.access_token().await.map_err(|e| self.err(op, key, e))?;
-            headers.insert(
-                "authorization".into(),
-                format!("Bearer {}", tok.expose_secret()),
-            );
+        // Skip SharedKey signing when `sas_token` is set (Go `driver.go:988-1006`).
+        let has_sas = self.cfg.sas_token.as_ref().is_some_and(|s| !s.is_empty());
+        if !has_sas {
+            if let Some(auth) =
+                self.sign_shared_key(method.as_str(), blob_key, query, &headers, body.len())?
+            {
+                headers.insert("authorization".into(), auth);
+            } else if let Some(tok) = &self.cfg.bearer_token
+                && !tok.is_empty()
+            {
+                headers.insert(
+                    "authorization".into(),
+                    format!("Bearer {}", tok.expose_secret()),
+                );
+            } else if let Some(msi) = &self.msi {
+                let tok = msi.access_token().await.map_err(|e| self.err(op, key, e))?;
+                headers.insert(
+                    "authorization".into(),
+                    format!("Bearer {}", tok.expose_secret()),
+                );
+            }
         }
 
         let url = self.blob_url(blob_key, query);
@@ -490,25 +514,37 @@ impl AzureDriver {
             utf8_percent_encode(&exp_s, NON_ALPHANUMERIC),
             utf8_percent_encode(&sig, NON_ALPHANUMERIC),
         );
+        let mut signed_headers = BTreeMap::new();
+        if method == "PUT" {
+            signed_headers.insert("x-ms-blob-type".into(), "BlockBlob".into());
+        }
         Ok(PresignedUrl {
             url,
             method: method.to_owned(),
             expires_at: exp,
+            signed_headers,
         })
     }
 }
 
 fn map_azure_status(status: reqwest::StatusCode, body: &str) -> Error {
-    let kind = match status.as_u16() {
-        404 => Kind::ObjectNotFound,
-        401 => Kind::InvalidCredentials,
-        403 => Kind::PermissionDenied,
-        304 | 412 | 416 => Kind::PreconditionFailed,
-        429 => Kind::RateLimited,
-        500..=599 => Kind::ProviderUnavailable,
+    let code = parse_xml(body)
+        .ok()
+        .and_then(|n| n.child_text("Code").map(str::to_owned))
+        .unwrap_or_default();
+    let kind = match (status.as_u16(), code.as_str()) {
+        (404, "ContainerNotFound" | "ContainerBeingDeleted") => Kind::BucketNotFound,
+        (404, _) => Kind::ObjectNotFound,
+        (401, _) => Kind::InvalidCredentials,
+        (403, _) => Kind::PermissionDenied,
+        (304 | 412 | 416, _) | (_, "ConditionNotMet" | "TargetConditionNotMet") => {
+            Kind::PreconditionFailed
+        }
+        (429, _) | (503, "ServerBusy") => Kind::RateLimited,
+        (500..=599, _) => Kind::ProviderUnavailable,
         _ => Kind::Other,
     };
-    Error::new(kind, format!("azure status {}: {body}", status.as_u16()))
+    Error::new(kind, format!("azure status {} {}: {body}", status.as_u16(), code))
 }
 
 #[async_trait]
@@ -1004,6 +1040,12 @@ impl Driver for AzureDriver {
         xml.push_str("</BlockList>");
         let mut hdrs = BTreeMap::new();
         hdrs.insert("content-type".into(), "application/xml".into());
+        if !obj.content_type.is_empty() {
+            hdrs.insert("x-ms-blob-content-type".into(), obj.content_type.clone());
+        }
+        for (k, v) in &obj.metadata {
+            hdrs.insert(format!("x-ms-meta-{}", k.to_ascii_lowercase()), v.clone());
+        }
         let _ = self
             .send(
                 ("complete_multipart", vkey.as_str()),
@@ -1015,7 +1057,11 @@ impl Driver for AzureDriver {
             )
             .await?;
         self.sessions.write().remove(upload_id);
-        self.head(vkey.as_str()).await
+        let mut stored = self.head(vkey.as_str()).await?;
+        if stored.id.is_empty() {
+            stored.id.clone_from(&obj.id);
+        }
+        Ok(stored)
     }
 
     async fn abort_multipart(&self, key: &str, upload_id: &str) -> Result<()> {
@@ -1063,6 +1109,9 @@ impl Driver for AzureDriver {
 impl PermanentDeleter for AzureDriver {
     async fn permanent_delete(&self, key: &str) -> Result<()> {
         let vkey = ValidatedKey::parse(key)?;
+        // Match Go `provider/azure/driver.go:545-667`: delete live blob + snapshots without
+        // `?deletetype=permanent` (which Azure rejects with 400 on live blobs), then purge any
+        // enumerated versions/snapshots.
         let mut hdrs = BTreeMap::new();
         hdrs.insert("x-ms-delete-snapshots".into(), "include".into());
         match self
@@ -1070,16 +1119,66 @@ impl PermanentDeleter for AzureDriver {
                 ("permanent_delete", vkey.as_str()),
                 Method::DELETE,
                 Some(vkey.as_str()),
-                &[("deletetype".into(), "permanent".into())],
+                &[],
                 hdrs,
                 Vec::new(),
             )
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.is(Kind::ObjectNotFound) => Ok(()),
-            Err(e) => Err(e),
+            Ok(_) => {}
+            Err(e) if e.is(Kind::ObjectNotFound) => {}
+            Err(e) => return Err(e),
         }
+        let query = vec![
+            ("restype".into(), "container".into()),
+            ("comp".into(), "list".into()),
+            ("prefix".into(), vkey.as_str().to_owned()),
+            ("include".into(), "versions,snapshots".into()),
+        ];
+        if let Ok(resp) = self
+            .send(
+                ("permanent_delete_list", vkey.as_str()),
+                Method::GET,
+                None,
+                &query,
+                BTreeMap::new(),
+                Vec::new(),
+            )
+            .await
+            && let Ok(text) = resp.text().await
+            && let Ok(root) = parse_xml(&text)
+            && let Some(blobs) = root.child("Blobs")
+        {
+            for blob in blobs.children_named("Blob") {
+                if blob.child_text("Name") != Some(vkey.as_str()) {
+                    continue;
+                }
+                let mut del_q = Vec::new();
+                if let Some(vid) = blob.child_text("VersionId").filter(|v| !v.is_empty()) {
+                    del_q.push(("versionid".into(), vid.to_owned()));
+                } else if let Some(snap) = blob.child_text("Snapshot").filter(|s| !s.is_empty()) {
+                    del_q.push(("snapshot".into(), snap.to_owned()));
+                } else {
+                    continue;
+                }
+                match self
+                    .send(
+                        ("permanent_delete_version", vkey.as_str()),
+                        Method::DELETE,
+                        Some(vkey.as_str()),
+                        &del_q,
+                        BTreeMap::new(),
+                        Vec::new(),
+                    )
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(e) if e.is(Kind::ObjectNotFound) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn permanent_delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {

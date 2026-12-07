@@ -73,7 +73,7 @@ impl std::fmt::Debug for MemoryDriver {
 /// Part ETag: `"<hex(sha256[:16])>"`.
 fn part_etag(data: &[u8]) -> String {
     let h = Sha256::digest(data);
-    let prefix = h.get(..16).unwrap_or(h.as_slice());
+    let prefix = h.get(..16).unwrap_or(h.as_ref());
     format!("\"{}\"", hex::encode(prefix))
 }
 
@@ -211,20 +211,29 @@ impl Driver for MemoryDriver {
     async fn delete_batch(&self, keys: &[String]) -> BatchDeleteOutcome {
         let mut deleted = Vec::with_capacity(keys.len());
         let mut errors = Vec::new();
+        let mut first_kind: Option<Kind> = None;
         let mut st = self.state.write();
         for k in keys {
-            match ValidatedKey::parse(k) {
+            match self.validate("delete_batch", k) {
                 Ok(vk) => {
                     st.items.remove(vk.as_str());
                     deleted.push(vk.into_inner());
                 }
-                Err(e) => errors.push(format!("{k}: {e}")),
+                Err(e) => {
+                    if first_kind.is_none() {
+                        first_kind = Some(e.kind);
+                    }
+                    errors.push(format!("{k}: {e}"));
+                }
             }
         }
         let error = if errors.is_empty() {
             None
         } else {
-            Some(Error::new(Kind::InvalidKey, errors.join("; ")))
+            Some(Error::new(
+                first_kind.unwrap_or(Kind::InvalidKey),
+                errors.join("; "),
+            ))
         };
         BatchDeleteOutcome::partial(deleted, error)
     }
