@@ -53,7 +53,8 @@ impl SqliteRegistry {
     fn decode_record(row: &SqliteRow) -> Result<Record> {
         let vis_str: String = row.try_get("visibility").map_err(|e| Self::map_err("scan", e))?;
         let status_str: String = row.try_get("status").map_err(|e| Self::map_err("scan", e))?;
-        let meta_raw: String = row.try_get("metadata").map_err(|e| Self::map_err("scan", e))?;
+        let meta_raw: Option<String> =
+            row.try_get("metadata").map_err(|e| Self::map_err("scan", e))?;
         let legal_hold_i64: i64 = row.try_get("legal_hold").map_err(|e| Self::map_err("scan", e))?;
         let created_raw: String = row.try_get("created_at").map_err(|e| Self::map_err("scan", e))?;
         let updated_raw: String = row.try_get("updated_at").map_err(|e| Self::map_err("scan", e))?;
@@ -67,10 +68,9 @@ impl SqliteRegistry {
             .try_get("deleted_at")
             .map_err(|e| Self::map_err("scan", e))?;
 
-        let metadata: BTreeMap<String, String> = if meta_raw.trim().is_empty() || meta_raw == "{}" {
-            BTreeMap::new()
-        } else {
-            serde_json::from_str(&meta_raw).unwrap_or_default()
+        let metadata: BTreeMap<String, String> = match meta_raw.as_deref().map(str::trim) {
+            None | Some("" | "{}" | "null") => BTreeMap::new(),
+            Some(s) => serde_json::from_str(s).unwrap_or_default(),
         };
 
         Ok(Record {
@@ -106,17 +106,18 @@ impl SqliteRegistry {
 
     fn decode_session(row: &SqliteRow) -> Result<UploadSession> {
         let status_str: String = row.try_get("status").map_err(|e| Self::map_err("scan_session", e))?;
-        let parts_raw: String = row.try_get("parts").map_err(|e| Self::map_err("scan_session", e))?;
+        let parts_raw: Option<String> = row
+            .try_get("parts")
+            .map_err(|e| Self::map_err("scan_session", e))?;
         let expires_raw: String = row
             .try_get("expires_at")
             .map_err(|e| Self::map_err("scan_session", e))?;
         let created_raw: String = row
             .try_get("created_at")
             .map_err(|e| Self::map_err("scan_session", e))?;
-        let parts: Vec<CompletedPart> = if parts_raw.trim().is_empty() {
-            Vec::new()
-        } else {
-            serde_json::from_str(&parts_raw).unwrap_or_default()
+        let parts: Vec<CompletedPart> = match parts_raw.as_deref().map(str::trim) {
+            None | Some("" | "[]" | "null") => Vec::new(),
+            Some(s) => serde_json::from_str(s).unwrap_or_default(),
         };
         Ok(UploadSession {
             id: row.try_get("session_id").map_err(|e| Self::map_err("scan_session", e))?,

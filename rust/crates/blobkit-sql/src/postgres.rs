@@ -46,11 +46,28 @@ impl PostgresRegistry {
         Error::new(Kind::Other, format!("postgres {op}: {err}"))
     }
 
+    fn decode_metadata_value(raw: Option<serde_json::Value>) -> BTreeMap<String, String> {
+        // Go `scanRecord` (`registry/sql/store.go:988-993`) reads the column as text and keeps
+        // the map only when `json.Unmarshal` into `map[string]string` succeeds: SQL NULL, `{}`,
+        // JSON `null` (written by older Go versions), non-objects and non-string values all
+        // decode to an empty map instead of failing the row.
+        raw.and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v).ok())
+            .unwrap_or_default()
+    }
+
+    fn decode_parts_value(raw: Option<serde_json::Value>) -> Vec<CompletedPart> {
+        // Go `scanSession` (`registry/sql/store.go:862-864`, `921-923`) writes `json.Marshal(nil)`
+        // as JSON `null` and ignores unmarshal errors, decoding NULL/null/malformed values to empty.
+        raw.and_then(|v| serde_json::from_value::<Vec<CompletedPart>>(v).ok())
+            .unwrap_or_default()
+    }
+
     fn decode_record(row: &PgRow) -> Result<Record> {
         let vis_str: String = row.try_get("visibility").map_err(|e| Self::map_err("scan", e))?;
         let status_str: String = row.try_get("status").map_err(|e| Self::map_err("scan", e))?;
-        let meta_json: Json<BTreeMap<String, String>> =
+        let meta_raw: Option<Json<serde_json::Value>> =
             row.try_get("metadata").map_err(|e| Self::map_err("scan", e))?;
+        let metadata = Self::decode_metadata_value(meta_raw.map(|Json(v)| v));
 
         Ok(Record {
             object_id: row.try_get("object_id").map_err(|e| Self::map_err("scan", e))?,
@@ -70,7 +87,7 @@ impl PostgresRegistry {
                 .map_err(|e| Self::map_err("scan", e))?,
             visibility: Visibility::parse(&vis_str).unwrap_or(Visibility::Public),
             status: LifecycleState::parse(&status_str).unwrap_or(LifecycleState::Pending),
-            metadata: meta_json.0,
+            metadata,
             retention_until: row
                 .try_get("retention_until")
                 .map_err(|e| Self::map_err("scan", e))?,
@@ -99,9 +116,10 @@ impl PostgresRegistry {
         let status_str: String = row
             .try_get("status")
             .map_err(|e| Self::map_err("scan_session", e))?;
-        let parts_json: Json<Vec<CompletedPart>> = row
+        let parts_raw: Option<Json<serde_json::Value>> = row
             .try_get("parts")
             .map_err(|e| Self::map_err("scan_session", e))?;
+        let parts = Self::decode_parts_value(parts_raw.map(|Json(v)| v));
         Ok(UploadSession {
             id: row
                 .try_get("session_id")
@@ -127,7 +145,7 @@ impl PostgresRegistry {
             total_size: row
                 .try_get("total_size")
                 .map_err(|e| Self::map_err("scan_session", e))?,
-            parts: parts_json.0,
+            parts,
             expires_at: row
                 .try_get("expires_at")
                 .map_err(|e| Self::map_err("scan_session", e))?,
@@ -726,5 +744,39 @@ mod tests {
         assert!(full.contains("JSONB"));
         assert!(full.contains("TIMESTAMP WITH TIME ZONE"));
         assert!(full.contains("idx_blobkit_records_status_expires"));
+    }
+
+    #[test]
+    fn postgres_decoders_handle_null_empty_and_partial_go_json() {
+        // Production Go rows: JSON `null`, SQL `NULL`, `{}`, non-object, non-string values
+        assert!(PostgresRegistry::decode_metadata_value(None).is_empty());
+        assert!(PostgresRegistry::decode_metadata_value(Some(serde_json::Value::Null)).is_empty());
+        assert!(PostgresRegistry::decode_metadata_value(Some(serde_json::json!({}))).is_empty());
+        assert!(PostgresRegistry::decode_metadata_value(Some(serde_json::json!([]))).is_empty());
+        assert!(
+            PostgresRegistry::decode_metadata_value(Some(serde_json::json!({"n": 123}))).is_empty()
+        );
+        let ok = PostgresRegistry::decode_metadata_value(Some(
+            serde_json::json!({"tenant": "shiro", "env": "prod"}),
+        ));
+        assert_eq!(ok.get("tenant").map(String::as_str), Some("shiro"));
+        assert_eq!(ok.get("env").map(String::as_str), Some("prod"));
+
+        // Go session parts: JSON `null` (nil slice), SQL `NULL`, `[]`, valid array, partial fields
+        assert!(PostgresRegistry::decode_parts_value(None).is_empty());
+        assert!(PostgresRegistry::decode_parts_value(Some(serde_json::Value::Null)).is_empty());
+        assert!(PostgresRegistry::decode_parts_value(Some(serde_json::json!([]))).is_empty());
+        assert!(PostgresRegistry::decode_parts_value(Some(serde_json::json!({}))).is_empty());
+        let parts = PostgresRegistry::decode_parts_value(Some(serde_json::json!([
+            {"part_number": 1, "etag": "\"e1\"", "size": 5242880},
+            {"part_number": 2}
+        ])));
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[0].part_number, 1);
+        assert_eq!(parts[0].etag, "\"e1\"");
+        assert_eq!(parts[0].size, 5_242_880);
+        assert_eq!(parts[1].part_number, 2);
+        assert_eq!(parts[1].etag, "");
+        assert_eq!(parts[1].size, 0);
     }
 }

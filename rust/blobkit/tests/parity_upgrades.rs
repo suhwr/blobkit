@@ -565,3 +565,91 @@ async fn fleet_loads_from_json_and_file_routes_and_rolls_back_on_error() {
         .unwrap_err();
     assert_eq!(err.kind, Kind::UnsupportedOperation);
 }
+
+#[tokio::test]
+async fn sweeper_step4_purges_physical_bytes_and_empty_provider_aborted_records() {
+    use blobkit::lifecycle::{Sweeper, SweeperConfig};
+    use blobkit::registry::Record;
+    use blobkit::store::sql::{SqliteRegistry, sqlx};
+    use tokio_util::sync::CancellationToken;
+
+    let mem = Arc::new(MemoryDriver::new(MemConfig {
+        name: "primary".into(),
+        bucket: "b".into(),
+        public_base_url: String::new(),
+    }));
+    let reg = Arc::new(
+        SqliteRegistry::connect_and_migrate("sqlite::memory:")
+            .await
+            .unwrap(),
+    );
+    let client = Arc::new(
+        ClientBuilder::new()
+            .driver(mem.clone())
+            .registry(reg.clone())
+            .build()
+            .unwrap(),
+    );
+
+    // Plant physical blobs for 3 stale Aborted records:
+    // 1. explicit provider = "primary" (must purge physical blob + DB row)
+    // 2. empty provider = "" (must ALSO purge physical blob + DB row when sweeper has no explicit provider filter)
+    // 3. legal_hold = true (must be spared!)
+    let stale_time = Utc::now() - ChronoDuration::hours(48);
+    for (oid, key, prov, locked) in [
+        ("aborted-prov", "aborted/with-provider.bin", "primary", false),
+        ("aborted-empty", "aborted/empty-provider.bin", "", false),
+        ("aborted-locked", "aborted/locked.bin", "primary", true),
+    ] {
+        mem.put(&Object::at(key), body("orphaned-bytes"), &PutOptions::sized(14))
+            .await
+            .unwrap();
+        reg.save(&Record {
+            object_id: oid.into(),
+            namespace: "default".into(),
+            key: key.into(),
+            bucket: "b".into(),
+            provider: prov.into(),
+            status: LifecycleState::Aborted,
+            legal_hold: locked,
+            created_at: stale_time,
+            updated_at: stale_time,
+            ..Record::default()
+        })
+        .await
+        .unwrap();
+    }
+    // Backdate updated_at past aborted_ttl in SQLite (save() stamps updated_at = now).
+    sqlx::query("UPDATE blobkit_records SET updated_at = ?")
+        .bind(stale_time.to_rfc3339())
+        .execute(reg.pool())
+        .await
+        .unwrap();
+
+    let sweeper = Sweeper::new(
+        Arc::clone(&client),
+        SweeperConfig {
+            aborted_ttl: Some(Duration::from_secs(3600)),
+            ..SweeperConfig::default()
+        },
+    );
+    let result = sweeper.run_once(&CancellationToken::new()).await.unwrap();
+    assert_eq!(result.aborted_purged, 2, "{result:?}");
+    assert!(result.errors.is_empty(), "{result:?}");
+
+    // Both unlocked stale aborted records MUST be purged from BOTH physical storage AND registry!
+    assert_eq!(
+        mem.head("aborted/with-provider.bin").await.unwrap_err().kind,
+        Kind::ObjectNotFound
+    );
+    assert_eq!(
+        mem.head("aborted/empty-provider.bin").await.unwrap_err().kind,
+        Kind::ObjectNotFound
+    );
+    assert!(reg.get_by_id("aborted-prov").await.is_err());
+    assert!(reg.get_by_id("aborted-empty").await.is_err());
+
+    // Locked aborted record MUST remain untouched in both storage and registry
+    assert!(mem.head("aborted/locked.bin").await.is_ok());
+    assert!(reg.get_by_id("aborted-locked").await.is_ok());
+}

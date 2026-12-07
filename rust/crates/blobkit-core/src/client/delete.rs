@@ -304,16 +304,31 @@ impl Client {
         };
 
         let now = Utc::now();
-        let mut by_provider: BTreeMap<String, Vec<Record>> = BTreeMap::new();
+        let mut by_driver: BTreeMap<String, (std::sync::Arc<dyn crate::driver::Driver>, Vec<Record>)> =
+            BTreeMap::new();
         let mut errors = Vec::new();
         for rec in records {
             if rec.is_locked(now) {
                 errors.push(format!("{}: {}", rec.object_id, Kind::ObjectLocked));
                 continue;
             }
-            by_provider
-                .entry(rec.provider.clone())
-                .or_default()
+            let driver = match self.router.select(&RouteContext {
+                op: Operation::PermanentDelete,
+                key: rec.key.clone(),
+                namespace: rec.namespace.clone(),
+                forced_provider: rec.provider.clone(),
+            }) {
+                Ok(d) => d,
+                Err(e) => {
+                    errors.push(format!("provider {}: {e}", rec.provider));
+                    continue;
+                }
+            };
+            let drv_name = driver.name().to_owned();
+            by_driver
+                .entry(drv_name)
+                .or_insert_with(|| (driver, Vec::new()))
+                .1
                 .push(rec);
         }
 
@@ -321,19 +336,7 @@ impl Client {
         let mut only_not_committed_ids = Vec::new();
         let mut committed_ids = Vec::new();
 
-        for (provider, recs) in by_provider {
-            let driver = match self.router.select(&RouteContext {
-                op: Operation::PermanentDelete,
-                key: String::new(),
-                namespace: String::new(),
-                forced_provider: provider.clone(),
-            }) {
-                Ok(d) => d,
-                Err(e) => {
-                    errors.push(format!("provider {provider}: {e}"));
-                    continue;
-                }
-            };
+        for (provider, (driver, recs)) in by_driver {
             let keys: Vec<String> = recs.iter().map(|r| r.key.clone()).collect();
             let outcome = permanent_delete_driver_batch(&driver, &keys).await;
             if let Some(e) = outcome.error {

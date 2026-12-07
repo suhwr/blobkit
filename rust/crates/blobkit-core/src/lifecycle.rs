@@ -16,8 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::client::Client;
 use crate::error::{Error, Kind, Result};
-use crate::object::LifecycleState;
-use crate::registry::Filter;
 
 /// RAII handle representing an acquired distributed lock lease; releasing occurs on [`Drop`].
 pub trait LeaseGuard: Send + Sync {}
@@ -122,10 +120,11 @@ impl Sweeper {
         };
 
         let now = Utc::now();
-        let target_providers: Vec<String> = if self.cfg.providers.is_empty() {
-            self.client.registered_providers()
-        } else {
+        let explicit_providers = !self.cfg.providers.is_empty();
+        let target_providers: Vec<String> = if explicit_providers {
             self.cfg.providers.clone()
+        } else {
+            self.client.registered_providers()
         };
 
         // 1. Drain expired committed unlocked objects
@@ -252,28 +251,32 @@ impl Sweeper {
         }
 
         // 4. Purge stale Aborted upload records older than `aborted_ttl`
-        if let Some(reg) = self.client.registry()
-            && let Some(ttl) = self.cfg.aborted_ttl
+        //    Includes empty-provider rows when no explicit provider list was configured,
+        //    and purges BOTH physical storage bytes and registry rows via `permanent_delete_batch`
+        //    (matching Go `lifecycle/sweeper.go:260-300`).
+        if let Some(ttl) = self.cfg.aborted_ttl
+            && !ttl.is_zero()
             && let Ok(cttl) = ChronoDuration::from_std(ttl)
         {
             let cutoff = now - cttl;
             for _ in 0..self.cfg.max_batches {
                 if cancel.is_cancelled() {
+                    res.errors.push(Kind::Canceled.to_string());
                     break;
                 }
-                let aborted = match reg
-                    .find(&Filter {
-                        status: Some(LifecycleState::Aborted),
-                        providers: target_providers.clone(),
-                        updated_before: Some(cutoff),
-                        limit: self.cfg.batch_size,
-                        ..Filter::default()
-                    })
+                let aborted = match self
+                    .client
+                    .find_stale_aborted_for_providers(
+                        cutoff,
+                        &target_providers,
+                        !explicit_providers,
+                        self.cfg.batch_size,
+                    )
                     .await
                 {
                     Ok(v) => v,
                     Err(e) => {
-                        res.errors.push(format!("find aborted: {e}"));
+                        res.errors.push(format!("find stale aborted: {e}"));
                         break;
                     }
                 };
@@ -281,19 +284,21 @@ impl Sweeper {
                     break;
                 }
                 let fetched = aborted.len();
-                let ids: Vec<String> = aborted.into_iter().map(|r| r.object_id).collect();
-                match reg.hard_delete_batch_conditionally(&ids, &[]).await {
-                    Ok(n) => {
-                        let count = usize::try_from(n).unwrap_or(usize::MAX);
-                        res.aborted_purged = res.aborted_purged.saturating_add(count);
-                        if count == 0 || fetched < self.cfg.batch_size {
-                            break;
-                        }
-                    }
-                    Err(e) => {
-                        res.errors.push(format!("purge aborted: {e}"));
-                        break;
-                    }
+                let ids: Vec<String> = aborted
+                    .into_iter()
+                    .filter(|r| !r.is_locked(now))
+                    .map(|r| r.object_id)
+                    .collect();
+                if ids.is_empty() {
+                    break;
+                }
+                let outcome = self.client.permanent_delete_batch(&ids).await;
+                res.aborted_purged = res.aborted_purged.saturating_add(outcome.deleted.len());
+                if let Some(e) = outcome.error {
+                    res.errors.push(format!("purge aborted batch: {e}"));
+                }
+                if outcome.deleted.is_empty() || fetched < self.cfg.batch_size {
+                    break;
                 }
             }
         }

@@ -258,10 +258,13 @@ pub struct ListResult {
 }
 
 /// Go `CompletedPart`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompletedPart {
+    #[serde(default)]
     pub part_number: i32,
+    #[serde(default)]
     pub etag: String,
+    #[serde(default)]
     pub size: i64,
 }
 

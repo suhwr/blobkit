@@ -386,7 +386,9 @@ impl Client {
         .await
     }
 
-    /// Queries stale `Pending`/`Aborted` objects older than `cutoff`, optionally scoped to providers.
+    /// Queries stale `Aborted` objects older than `cutoff`, optionally scoped to `providers`
+    /// (plus empty-provider records when `include_empty_provider` is `true`, matching Go
+    /// `FindStaleAbortedObjectsForProviders`).
     pub async fn find_stale_aborted_for_providers(
         &self,
         cutoff: DateTime<Utc>,
@@ -400,22 +402,22 @@ impl Client {
                 "registry is required for lifecycle queries",
             )
         })?;
-        let mut all = reg
-            .find(&Filter {
-                status: Some(LifecycleState::Aborted),
-                updated_before: Some(cutoff),
-                exclude_locked: true,
-                limit,
-                ..Filter::default()
-            })
-            .await?;
+        let mut query_providers = Vec::new();
         if !providers.is_empty() {
-            all.retain(|r| {
-                providers.contains(&r.provider)
-                    || (include_empty_provider && r.provider.is_empty())
-            });
+            query_providers.extend(providers.iter().cloned());
+            if include_empty_provider && !query_providers.iter().any(String::is_empty) {
+                query_providers.push(String::new());
+            }
         }
-        Ok(all)
+        reg.find(&Filter {
+            status: Some(LifecycleState::Aborted),
+            providers: query_providers,
+            updated_before: Some(cutoff),
+            exclude_locked: true,
+            limit,
+            ..Filter::default()
+        })
+        .await
     }
 
     /// Queries expired active multipart upload sessions from the registry.

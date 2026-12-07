@@ -132,3 +132,43 @@ async fn sqlite_registry_writes_rows_compatible_with_go_schema() {
     // Must parse cleanly as standard RFC 3339 / Go time.RFC3339Nano
     assert!(chrono::DateTime::parse_from_rfc3339(&created_str).is_ok());
 }
+
+#[tokio::test]
+async fn sqlite_registry_handles_go_null_metadata_and_session_parts() {
+    let reg = SqliteRegistry::connect_and_migrate("sqlite::memory:")
+        .await
+        .unwrap();
+
+    // Go older versions wrote literal JSON `null` for nil metadata maps and nil session part slices.
+    sqlx::query(
+        "INSERT INTO blobkit_records \
+         (object_id, namespace, owner_id, storage_key, bucket, provider, mime_type, size, \
+          checksum_sha256, etag, original_filename, visibility, status, metadata, \
+          legal_hold, client_checksum, created_at, updated_at) \
+         VALUES \
+         ('null-meta-1', 'default', '', 'k/null1', 'b', 'r2', 'text/plain', 5, \
+          '', '', 'a.txt', 'public', 'committed', 'null', 0, '', \
+          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(reg.pool())
+    .await
+    .unwrap();
+
+    let rec = reg.get_by_id("null-meta-1").await.unwrap();
+    assert!(rec.metadata.is_empty());
+
+    sqlx::query(
+        "INSERT INTO blobkit_sessions \
+         (session_id, object_id, storage_key, bucket, provider, upload_id, part_size, total_size, \
+          status, parts, expires_at, created_at) \
+         VALUES \
+         ('null-sess-1', 'obj-1', 'k/mp1', 'b', 'r2', 'up-1', 5242880, 10485760, \
+          'active', 'null', '2027-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+    )
+    .execute(reg.pool())
+    .await
+    .unwrap();
+
+    let sess = reg.get_session("null-sess-1").await.unwrap();
+    assert!(sess.parts.is_empty());
+}
