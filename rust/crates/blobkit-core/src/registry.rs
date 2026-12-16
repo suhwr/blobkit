@@ -236,7 +236,34 @@ pub trait MetadataStore: Send + Sync {
         before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<UploadSession>>;
-
+    /// Provider-scoped stale active-session lookup so shared registries do not starve sessions.
+    async fn find_stale_sessions_for_providers(
+        &self,
+        before: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        let sessions = self.find_stale_sessions(before, limit).await?;
+        if providers.is_empty() {
+            return Ok(sessions);
+        }
+        Ok(sessions
+            .into_iter()
+            .filter(|s| {
+                providers.iter().any(|p| p == &s.provider)
+                    || (include_empty_provider && s.provider.is_empty())
+            })
+            .collect())
+    }
+    /// Returns committed/aborted session tombstones whose expiry is on or before `before`.
+    async fn find_stale_terminal_sessions(
+        &self,
+        _before: DateTime<Utc>,
+        _limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        Ok(Vec::new())
+    }
     async fn close(&self) -> Result<()>;
 }
 
@@ -419,6 +446,8 @@ impl MetadataStore for MemoryRegistry {
         rec.updated_at = now;
         if status == LifecycleState::Deleted {
             rec.deleted_at = Some(now);
+        } else {
+            rec.deleted_at = None;
         }
         Ok(())
     }
@@ -620,11 +649,45 @@ impl MetadataStore for MemoryRegistry {
         before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<UploadSession>> {
+        self.find_stale_sessions_for_providers(before, &[], true, limit).await
+    }
+    async fn find_stale_sessions_for_providers(
+        &self,
+        before: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
         let cap = if limit == 0 { 100 } else { limit };
         let map = self.sessions.read();
         let mut out: Vec<UploadSession> = map
             .values()
-            .filter(|s| s.status == SessionState::Active && s.expires_at <= before)
+            .filter(|s| {
+                s.status == SessionState::Active
+                    && s.expires_at <= before
+                    && (providers.is_empty()
+                        || providers.iter().any(|p| p == &s.provider)
+                        || (include_empty_provider && s.provider.is_empty()))
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.expires_at);
+        out.truncate(cap);
+        Ok(out)
+    }
+    async fn find_stale_terminal_sessions(
+        &self,
+        before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        let cap = if limit == 0 { 100 } else { limit };
+        let map = self.sessions.read();
+        let mut out: Vec<UploadSession> = map
+            .values()
+            .filter(|s| {
+                matches!(s.status, SessionState::Committed | SessionState::Aborted)
+                    && s.expires_at <= before
+            })
             .cloned()
             .collect();
         out.sort_by_key(|s| s.expires_at);

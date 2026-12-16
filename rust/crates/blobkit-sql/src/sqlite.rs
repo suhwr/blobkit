@@ -705,6 +705,68 @@ impl MetadataStore for SqliteRegistry {
         rows.iter().map(Self::decode_session).collect()
     }
 
+    async fn find_stale_sessions_for_providers(
+        &self,
+        before: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        let cap = if limit == 0 {
+            100i64
+        } else {
+            i64::try_from(limit).unwrap_or(100)
+        };
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_SESSIONS);
+        qb.push(" WHERE status = ")
+            .push_bind(SessionState::Active.as_str())
+            .push(" AND expires_at <= ")
+            .push_bind(format_sqlite_ts(before));
+        if !providers.is_empty() {
+            qb.push(" AND provider IN (");
+            let mut sep = qb.separated(", ");
+            for p in providers {
+                sep.push_bind(p.clone());
+            }
+            if include_empty_provider {
+                sep.push_bind(String::new());
+            }
+            sep.push_unseparated(")");
+        }
+        qb.push(" ORDER BY expires_at ASC LIMIT ").push_bind(cap);
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Self::map_err("find_stale_sessions_for_providers", e))?;
+        rows.iter().map(Self::decode_session).collect()
+    }
+    async fn find_stale_terminal_sessions(
+        &self,
+        before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        let cap = if limit == 0 {
+            100i64
+        } else {
+            i64::try_from(limit).unwrap_or(100)
+        };
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(SELECT_SESSIONS);
+        qb.push(" WHERE status IN (")
+            .push_bind(SessionState::Committed.as_str())
+            .push(", ")
+            .push_bind(SessionState::Aborted.as_str())
+            .push(") AND expires_at <= ")
+            .push_bind(format_sqlite_ts(before))
+            .push(" ORDER BY expires_at ASC LIMIT ")
+            .push_bind(cap);
+        let rows = qb
+            .build()
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| Self::map_err("find_stale_terminal_sessions", e))?;
+        rows.iter().map(Self::decode_session).collect()
+    }
     async fn close(&self) -> Result<()> {
         self.pool.close().await;
         Ok(())

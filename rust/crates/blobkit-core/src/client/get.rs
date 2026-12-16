@@ -17,7 +17,7 @@ use crate::object::{
 };
 use crate::observer::Operation;
 use crate::policy::{ValidationInput, sanitize_filename};
-use crate::registry::{Filter, Record, UploadSession};
+use crate::registry::{Filter, Record, SessionState, UploadSession};
 use crate::router::RouteContext;
 use crate::seeker::RangeSeeker;
 use crate::types::ExpectedSize;
@@ -530,19 +530,110 @@ impl Client {
         .await
     }
 
+    /// Queries stale `Pending` upload records older than `cutoff`, optionally scoped to
+    /// `providers` (plus empty-provider records when `include_empty_provider` is `true`).
+    pub async fn find_stale_pending_for_providers(
+        &self,
+        cutoff: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<Record>> {
+        let reg = self.registry.as_ref().ok_or_else(|| {
+            Error::new(
+                Kind::UnsupportedOperation,
+                "registry is required for lifecycle queries",
+            )
+        })?;
+        let mut query_providers = Vec::new();
+        if !providers.is_empty() {
+            query_providers.extend(providers.iter().cloned());
+            if include_empty_provider && !query_providers.iter().any(String::is_empty) {
+                query_providers.push(String::new());
+            }
+        }
+        reg.find(&Filter {
+            status: Some(LifecycleState::Pending),
+            providers: query_providers,
+            updated_before: Some(cutoff),
+            exclude_locked: true,
+            limit,
+            ..Filter::default()
+        })
+        .await
+    }
     /// Queries expired active multipart upload sessions from the registry.
     pub async fn find_stale_sessions(
         &self,
         before: DateTime<Utc>,
         limit: usize,
     ) -> Result<Vec<UploadSession>> {
-        let reg = self.registry.as_ref().ok_or_else(|| {
-            Error::new(
-                Kind::UnsupportedOperation,
-                "registry is required for session queries",
-            )
-        })?;
-        reg.find_stale_sessions(before, limit).await
+        if let Some(reg) = &self.registry {
+            return reg.find_stale_sessions(before, limit).await;
+        }
+        self.find_stale_sessions_for_providers(before, &[], true, limit).await
+    }
+    /// Provider-scoped stale active-session query, avoiding cross-service starvation.
+    pub async fn find_stale_sessions_for_providers(
+        &self,
+        before: DateTime<Utc>,
+        providers: &[String],
+        include_empty_provider: bool,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        if let Some(reg) = &self.registry {
+            return reg
+                .find_stale_sessions_for_providers(before, providers, include_empty_provider, limit)
+                .await;
+        }
+        let map = self.sessions.read();
+        let mut out: Vec<UploadSession> = map
+            .values()
+            .filter(|s| {
+                s.status == SessionState::Active
+                    && s.expires_at <= before
+                    && (providers.is_empty()
+                        || providers.iter().any(|p| p == &s.provider)
+                        || (include_empty_provider && s.provider.is_empty()))
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.expires_at);
+        out.truncate(limit.max(1));
+        Ok(out)
+    }
+    /// Queries committed/aborted session tombstones past their expiry for pruning.
+    pub async fn find_stale_terminal_sessions(
+        &self,
+        before: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<UploadSession>> {
+        if let Some(reg) = &self.registry {
+            return reg.find_stale_terminal_sessions(before, limit).await;
+        }
+        let map = self.sessions.read();
+        let mut out: Vec<UploadSession> = map
+            .values()
+            .filter(|s| {
+                matches!(s.status, SessionState::Committed | SessionState::Aborted)
+                    && s.expires_at <= before
+            })
+            .cloned()
+            .collect();
+        out.sort_by_key(|s| s.expires_at);
+        out.truncate(limit.max(1));
+        Ok(out)
+    }
+    /// Deletes a persisted upload session (registry row or in-memory local session).
+    pub async fn delete_upload_session(&self, session_id: &str) -> Result<()> {
+        if let Some(reg) = &self.registry {
+            return reg.delete_session(session_id).await;
+        }
+        self.sessions
+            .write()
+            .remove(session_id)
+            .map(|_| ())
+            .ok_or_else(|| Error::from(Kind::SessionNotFound))
     }
 
     /// Resolves a public/CDN URL for an object ID or key.

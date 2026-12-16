@@ -208,7 +208,23 @@ pub async fn run_registry_contract<S: MetadataStore>(store: &S) {
     let stale = store.find_stale_sessions(now, 10).await.expect("find_stale_sessions");
     assert_eq!(stale.len(), 1);
     assert_eq!(stale[0].id, "sess-1");
-
+    let scoped = store
+        .find_stale_sessions_for_providers(now, &["s3".into()], false, 10)
+        .await
+        .expect("find_stale_sessions_for_providers");
+    assert_eq!(scoped.len(), 1);
+    assert_eq!(scoped[0].id, "sess-1");
+    let other_provider = store
+        .find_stale_sessions_for_providers(now, &["other".into()], false, 10)
+        .await
+        .expect("provider-scoped stale sessions");
+    assert!(other_provider.is_empty());
+    let terminal = store
+        .find_stale_terminal_sessions(now, 10)
+        .await
+        .expect("find_stale_terminal_sessions");
+    assert_eq!(terminal.len(), 1);
+    assert_eq!(terminal[0].id, "sess-2");
     store.delete_session("sess-1").await.expect("delete_session");
     assert_eq!(
         store.get_session("sess-1").await.unwrap_err().kind,

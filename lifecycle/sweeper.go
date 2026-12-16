@@ -33,6 +33,10 @@ type SweeperConfig struct {
 	// AbortedTTL is the retention period before stale aborted upload records are purged.
 	// Default is 24 hours. Set to a negative duration to disable aborted record cleanup.
 	AbortedTTL time.Duration
+	// PendingTTL is the maximum age of orphaned pending upload records (e.g. presigned
+	// uploads that were never committed) before they are purged.
+	// Default is 24 hours. Set to a negative duration to disable pending record cleanup.
+	PendingTTL time.Duration
 
 	// BatchSize bounds the number of records inspected or purged per batch.
 	// Default is 100.
@@ -64,7 +68,9 @@ type SweepResult struct {
 	ExpiredPurged    int           `json:"expired_purged"`
 	SoftDeletePurged int           `json:"soft_delete_purged"`
 	SessionsAborted  int           `json:"sessions_aborted"`
+	SessionsPruned   int           `json:"sessions_pruned"`
 	AbortedPurged    int           `json:"aborted_purged"`
+	PendingPurged    int           `json:"pending_purged"`
 	Duration         time.Duration `json:"duration"`
 	Errors           []error       `json:"errors,omitempty"`
 }
@@ -94,6 +100,9 @@ func NewSweeper(client *blobkit.Client, cfg SweeperConfig) (*Sweeper, error) {
 	}
 	if cfg.AbortedTTL == 0 {
 		cfg.AbortedTTL = 24 * time.Hour
+	}
+	if cfg.PendingTTL == 0 {
+		cfg.PendingTTL = 24 * time.Hour
 	}
 	if cfg.BatchSize <= 0 {
 		cfg.BatchSize = 100
@@ -133,14 +142,6 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 	if !explicitProviders {
 		targetProviders = s.client.RegisteredProviders()
 	}
-	var providerSet map[string]struct{}
-	if len(targetProviders) > 0 {
-		providerSet = make(map[string]struct{}, len(targetProviders))
-		for _, p := range targetProviders {
-			providerSet[p] = struct{}{}
-		}
-	}
-
 	// 1. Purge expired objects in bulk batches (drain loop)
 	for batch := 0; batch < s.cfg.MaxBatches; batch++ {
 		if ctx.Err() != nil {
@@ -222,14 +223,14 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 		}
 	}
 
-	// 3. Abort stale multipart upload sessions (drain loop)
+	// 3. Abort stale active multipart upload sessions (drain loop, provider-scoped in store)
 	sessionCutoff := now.Add(-s.cfg.MultipartStaleTTL)
 	for batch := 0; batch < s.cfg.MaxBatches; batch++ {
 		if ctx.Err() != nil {
 			res.Errors = append(res.Errors, ctx.Err())
 			break
 		}
-		staleSessions, err := s.client.FindStaleSessions(ctx, sessionCutoff, s.cfg.BatchSize)
+		staleSessions, err := s.client.FindStaleSessionsForProviders(ctx, sessionCutoff, targetProviders, !explicitProviders, s.cfg.BatchSize)
 		if err != nil {
 			res.Errors = append(res.Errors, fmt.Errorf("find stale sessions: %w", err))
 			break
@@ -240,11 +241,6 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 
 		abortedInBatch := 0
 		for _, sess := range staleSessions {
-			if providerSet != nil && sess.Provider != "" {
-				if _, ok := providerSet[sess.Provider]; !ok {
-					continue
-				}
-			}
 			if abortErr := s.client.AbortResumableUpload(ctx, sess.ID); abortErr != nil {
 				res.Errors = append(res.Errors, fmt.Errorf("abort session %s: %w", sess.ID, abortErr))
 			} else {
@@ -257,7 +253,38 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 		}
 	}
 
-	// 4. Purge stale aborted upload records (drain loop)
+	// 4. Prune committed/aborted session tombstones past their expiry window.
+	for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+		if ctx.Err() != nil {
+			res.Errors = append(res.Errors, ctx.Err())
+			break
+		}
+		terminalSessions, err := s.client.FindStaleTerminalSessions(ctx, sessionCutoff, s.cfg.BatchSize)
+		if err != nil {
+			res.Errors = append(res.Errors, fmt.Errorf("find stale terminal sessions: %w", err))
+			break
+		}
+		if len(terminalSessions) == 0 {
+			break
+		}
+		prunedInBatch := 0
+		for _, sess := range terminalSessions {
+			if delErr := s.client.DeleteUploadSession(ctx, sess.ID); delErr != nil {
+				if !blobkit.IsNotFound(delErr) {
+					res.Errors = append(res.Errors, fmt.Errorf("prune session %s: %w", sess.ID, delErr))
+				}
+				continue
+			}
+			res.SessionsPruned++
+			prunedInBatch++
+		}
+		if prunedInBatch == 0 || len(terminalSessions) < s.cfg.BatchSize {
+			break
+		}
+	}
+
+	// 5. Purge stale unlocked aborted upload records (drain loop). The finder excludes locked
+	// rows before applying the batch limit, so locked records cannot starve cleanup.
 	if s.cfg.AbortedTTL > 0 {
 		abortedCutoff := now.Add(-s.cfg.AbortedTTL)
 		for batch := 0; batch < s.cfg.MaxBatches; batch++ {
@@ -276,16 +303,7 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 
 			candidateIDs := make([]string, 0, len(abortedRecords))
 			for _, rec := range abortedRecords {
-				if rec.LegalHold {
-					continue
-				}
-				if rec.RetentionUntil != nil && rec.RetentionUntil.After(now) {
-					continue
-				}
 				candidateIDs = append(candidateIDs, rec.ObjectID)
-			}
-			if len(candidateIDs) == 0 {
-				break
 			}
 
 			deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
@@ -294,6 +312,37 @@ func (s *Sweeper) RunOnce(ctx context.Context) (*SweepResult, error) {
 				res.Errors = append(res.Errors, fmt.Errorf("purge aborted batch: %w", delErr))
 			}
 			if len(deleted) == 0 || len(abortedRecords) < s.cfg.BatchSize {
+				break
+			}
+		}
+	}
+
+	// 6. Purge stale unlocked orphaned pending upload records (e.g. never-committed presigned uploads).
+	if s.cfg.PendingTTL > 0 {
+		pendingCutoff := now.Add(-s.cfg.PendingTTL)
+		for batch := 0; batch < s.cfg.MaxBatches; batch++ {
+			if ctx.Err() != nil {
+				res.Errors = append(res.Errors, ctx.Err())
+				break
+			}
+			pendingRecords, err := s.client.FindStalePendingObjectsForProviders(ctx, pendingCutoff, targetProviders, !explicitProviders, s.cfg.BatchSize)
+			if err != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("find stale pending: %w", err))
+				break
+			}
+			if len(pendingRecords) == 0 {
+				break
+			}
+			candidateIDs := make([]string, 0, len(pendingRecords))
+			for _, rec := range pendingRecords {
+				candidateIDs = append(candidateIDs, rec.ObjectID)
+			}
+			deleted, delErr := s.client.PermanentDeleteBatch(ctx, candidateIDs)
+			res.PendingPurged += len(deleted)
+			if delErr != nil {
+				res.Errors = append(res.Errors, fmt.Errorf("purge pending batch: %w", delErr))
+			}
+			if len(deleted) == 0 || len(pendingRecords) < s.cfg.BatchSize {
 				break
 			}
 		}

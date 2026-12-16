@@ -106,37 +106,56 @@ impl Client {
         };
 
         if let Some(reg) = &self.registry {
-            // Persist Pending record so attributes survive commit (Go `blobkit.go:2125-2152`).
-            let pending = Record {
-                object_id: object_id.clone(),
-                namespace: opts.namespace.clone(),
-                owner_id: opts.owner_id.clone(),
-                key: vkey.as_str().to_owned(),
-                bucket: String::new(),
-                provider: driver.name().to_owned(),
-                mime_type: opts.content_type.clone(),
-                size: opts.size.max(0),
-                checksum_sha256: String::new(),
-                etag: String::new(),
-                original_filename: clean_filename,
-                visibility,
-                status: LifecycleState::Pending,
-                metadata: opts.metadata.clone(),
-                retention_until: opts.retention_until,
-                expires_at: opts.expires_at,
-                legal_hold: opts.legal_hold,
-                client_checksum: opts.client_checksum.clone(),
-                created_at: now,
-                updated_at: now,
-                deleted_at: None,
+            // Preserve an existing committed record so a failed overwrite never turns it into
+            // an aborted zombie while the multipart upload is still in flight.
+            let previous_record = match reg.get_by_id(&object_id).await {
+                Ok(r) => Some(r),
+                Err(_) => reg.get_by_key(vkey.as_str()).await.ok(),
             };
-            if let Err(e) = reg.save(&pending).await {
-                let _ = driver.abort_multipart(vkey.as_str(), &upload_id).await;
-                return Err(e);
+            let preserve_existing = previous_record
+                .as_ref()
+                .is_some_and(|r| r.status == LifecycleState::Committed);
+            let mut registry_mutated = false;
+            if !preserve_existing {
+                // Persist Pending record so attributes survive commit (Go `blobkit.go:2125-2152`).
+                let pending = Record {
+                    object_id: object_id.clone(),
+                    namespace: opts.namespace.clone(),
+                    owner_id: opts.owner_id.clone(),
+                    key: vkey.as_str().to_owned(),
+                    bucket: String::new(),
+                    provider: driver.name().to_owned(),
+                    mime_type: opts.content_type.clone(),
+                    size: opts.size.max(0),
+                    checksum_sha256: String::new(),
+                    etag: String::new(),
+                    original_filename: clean_filename,
+                    visibility,
+                    status: LifecycleState::Pending,
+                    metadata: opts.metadata.clone(),
+                    retention_until: opts.retention_until,
+                    expires_at: opts.expires_at,
+                    legal_hold: opts.legal_hold,
+                    client_checksum: opts.client_checksum.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    deleted_at: None,
+                };
+                if let Err(e) = reg.save(&pending).await {
+                    let _ = driver.abort_multipart(vkey.as_str(), &upload_id).await;
+                    return Err(e);
+                }
+                registry_mutated = true;
             }
             if let Err(e) = reg.save_session(&session).await {
                 let _ = driver.abort_multipart(vkey.as_str(), &upload_id).await;
-                let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                if registry_mutated {
+                    if let Some(previous) = previous_record {
+                        let _ = reg.save(&previous).await;
+                    } else {
+                        let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                    }
+                }
                 return Err(e);
             }
         } else {
@@ -224,6 +243,23 @@ impl Client {
     pub async fn complete_upload(&self, session_id: &str) -> Result<Object> {
         let _guard = self.session_locks.lock(session_id.to_owned()).await;
         let mut session = self.load_session(session_id).await?;
+        if session.status == SessionState::Committed {
+            let driver = self.router.select(&RouteContext {
+                op: Operation::Multipart,
+                key: session.key.clone(),
+                namespace: String::new(),
+                forced_provider: session.provider.clone(),
+            })?;
+            if driver.head(&session.key).await.is_ok()
+                && let Some(reg) = &self.registry
+                && let Ok(rec) = reg.get_by_id(&session.object_id).await
+                && rec.status == LifecycleState::Committed
+            {
+                self.evict_cache(&[&rec.object_id, &rec.key]);
+                return Ok(rec.to_object());
+            }
+            return Err(Kind::MultipartInvalidState.into());
+        }
         if session.status != SessionState::Active {
             return Err(Kind::MultipartInvalidState.into());
         }
@@ -329,11 +365,21 @@ impl Client {
             if let Err(e) = reg.save(&rec).await {
                 return Err(Error::wrap("complete_upload", &stored.key, &stored.provider, e));
             }
-            let _ = reg.delete_session(session_id).await;
+            session.status = SessionState::Committed;
+            if let Err(e) = reg.save_session(&session).await {
+                return Err(Error::wrap(
+                    "complete_upload_session",
+                    &stored.key,
+                    &stored.provider,
+                    e,
+                ));
+            }
         } else {
-            self.sessions.write().remove(session_id);
+            session.status = SessionState::Committed;
+            self.sessions
+                .write()
+                .insert(session.id.clone(), session.clone());
         }
-        session.status = SessionState::Committed;
         self.evict_cache(&[&stored.id, &stored.key]);
         Ok(stored)
     }
@@ -346,6 +392,9 @@ impl Client {
             Err(e) if e.is(Kind::SessionNotFound) => return Ok(()),
             Err(e) => return Err(e),
         };
+        if session.status != SessionState::Active {
+            return Err(Kind::MultipartInvalidState.into());
+        }
         if let Ok(driver) = self.router.select(&RouteContext {
             op: Operation::Multipart,
             key: session.key.clone(),
@@ -355,8 +404,13 @@ impl Client {
             let _ = driver.abort_multipart(&session.key, &session.upload_id).await;
         }
         if let Some(reg) = &self.registry {
-            let _ = reg.delete_session(session_id).await;
-            if !session.object_id.is_empty() {
+            // Delete session first; if this fails the row stays active so the next sweep/retry
+            // can clean it instead of leaking an unreachable aborted tombstone.
+            reg.delete_session(session_id).await?;
+            if !session.object_id.is_empty()
+                && let Ok(rec) = reg.get_by_id(&session.object_id).await
+                && rec.status == LifecycleState::Pending
+            {
                 let _ = reg
                     .update_status(&session.object_id, LifecycleState::Aborted)
                     .await;
@@ -366,7 +420,6 @@ impl Client {
         }
         Ok(())
     }
-
     /// Lists uploaded parts recorded for a multipart session.
     pub async fn list_session_parts(&self, session_id: &str) -> Result<Vec<CompletedPart>> {
         let session = self.load_session(session_id).await?;

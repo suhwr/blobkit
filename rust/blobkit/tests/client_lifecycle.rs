@@ -528,3 +528,229 @@ async fn verify_integrity_raii_drop_rollback_and_copy_rollback() {
         Kind::ObjectNotFound
     );
 }
+
+#[tokio::test]
+async fn zombie_session_abort_rejected_and_sweeper_prunes_pending_aborted_and_terminal() {
+    let drv = Arc::new(MemoryDriver::new(MemConfig {
+        name: "mem-zombie".into(),
+        ..MemConfig::default()
+    }));
+    let reg = Arc::new(MemoryRegistry::new());
+    let client = Arc::new(
+        Client::builder()
+            .driver(drv.clone())
+            .registry(reg.clone())
+            .build()
+            .unwrap(),
+    );
+    let sess = client
+        .init_upload(
+            PutOptions {
+                key: "committed-session.bin".into(),
+                ..PutOptions::default()
+            },
+            5,
+        )
+        .await
+        .unwrap();
+    client
+        .upload_part(&sess.id, 1, body("hello"), 5)
+        .await
+        .unwrap();
+    let obj = client.complete_upload(&sess.id).await.unwrap();
+    // Aborting a committed session must be rejected and keep the object intact.
+    assert!(client.abort_upload(&sess.id).await.is_err());
+    assert!(client.exists(&obj.id).await.unwrap());
+    assert_eq!(
+        reg.get_by_id(&obj.id).await.unwrap().status,
+        LifecycleState::Committed
+    );
+    // Backdate the committed session tombstone and add locked pending/aborted artifacts.
+    let mut committed_sess = reg.get_session(&sess.id).await.unwrap();
+    assert_eq!(committed_sess.status, SessionState::Committed);
+    committed_sess.expires_at = Utc::now() - ChronoDuration::hours(2);
+    reg.save_session(&committed_sess).await.unwrap();
+    let now = Utc::now();
+    for (id, status, locked) in [
+        ("pending-stale", LifecycleState::Pending, false),
+        ("pending-locked", LifecycleState::Pending, true),
+        ("aborted-stale", LifecycleState::Aborted, false),
+        ("aborted-locked", LifecycleState::Aborted, true),
+    ] {
+        reg.save(&Record {
+            object_id: id.into(),
+            key: format!("{id}.bin"),
+            provider: "mem-zombie".into(),
+            status,
+            legal_hold: locked,
+            created_at: now - ChronoDuration::seconds(5),
+            updated_at: now - ChronoDuration::seconds(5),
+            ..Record::default()
+        })
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    let sweeper = Sweeper::new(
+        Arc::clone(&client),
+        SweeperConfig {
+            multipart_stale_ttl: Duration::from_millis(1),
+            aborted_ttl: Some(Duration::from_millis(1)),
+            pending_ttl: Some(Duration::from_millis(1)),
+            batch_size: 10,
+            ..SweeperConfig::default()
+        },
+    );
+    let cancel = CancellationToken::new();
+    let res = sweeper.run_once(&cancel).await.unwrap();
+    assert!(res.errors.is_empty(), "unexpected errors: {:?}", res.errors);
+    assert_eq!(res.pending_purged, 1);
+    assert_eq!(res.aborted_purged, 1);
+    assert_eq!(res.sessions_pruned, 1);
+    for locked_id in ["pending-locked", "aborted-locked"] {
+        assert_eq!(
+            reg.get_by_id(locked_id).await.unwrap().status,
+            if locked_id.starts_with("pending") {
+                LifecycleState::Pending
+            } else {
+                LifecycleState::Aborted
+            }
+        );
+    }
+    for stale_id in ["pending-stale", "aborted-stale"] {
+        assert_eq!(
+            reg.get_by_ids_including_deleted(&[stale_id.into()])
+                .await
+                .unwrap()
+                .len(),
+            0
+        );
+    }
+    assert_eq!(res.sessions_aborted, 0);
+    assert_eq!(
+        reg.get_session(&sess.id).await.unwrap_err().kind,
+        Kind::SessionNotFound
+    );
+    assert_eq!(
+        reg.get_by_id(&obj.id).await.unwrap().status,
+        LifecycleState::Committed
+    );
+    assert!(client.exists(&obj.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn failed_overwrite_preserves_previous_committed_record() {
+    let drv = Arc::new(MemoryDriver::new(MemConfig::default()));
+    let reg = Arc::new(FaultyRegistry::new(false, false));
+    let client = Client::builder()
+        .driver(drv.clone())
+        .registry(reg.clone())
+        .build()
+        .unwrap();
+    let initial = client
+        .put_bytes(
+            b"original".to_vec(),
+            PutOptions {
+                key: "overwrite.bin".into(),
+                ..PutOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    reg.fail_on_committed.store(true, Ordering::SeqCst);
+    assert!(
+        client
+            .put_bytes(
+                b"replacement".to_vec(),
+                PutOptions {
+                    key: "overwrite.bin".into(),
+                    ..PutOptions::default()
+                },
+            )
+            .await
+            .is_err()
+    );
+    reg.fail_on_committed.store(false, Ordering::SeqCst);
+    let preserved = reg.get_by_id(&initial.id).await.unwrap();
+    assert_eq!(preserved.status, LifecycleState::Committed);
+    let aborted = reg
+        .find(&Filter {
+            status: Some(LifecycleState::Aborted),
+            ..Filter::default()
+        })
+        .await
+        .unwrap();
+    assert!(aborted.is_empty());
+}
+
+#[tokio::test]
+async fn sweeper_does_not_starve_sessions_across_providers() {
+    let drv = Arc::new(MemoryDriver::new(MemConfig {
+        name: "local-provider".into(),
+        ..MemConfig::default()
+    }));
+    let reg = Arc::new(MemoryRegistry::new());
+    let client = Arc::new(
+        Client::builder()
+            .driver(drv)
+            .registry(reg.clone())
+            .build()
+            .unwrap(),
+    );
+    let past = Utc::now() - ChronoDuration::hours(48);
+    for (id, provider, offset) in [
+        (
+            "foreign-session",
+            "other-provider",
+            ChronoDuration::hours(-1),
+        ),
+        ("local-session", "local-provider", ChronoDuration::hours(0)),
+    ] {
+        reg.save(&Record {
+            object_id: format!("obj-{id}"),
+            key: format!("{id}.bin"),
+            provider: provider.into(),
+            status: LifecycleState::Pending,
+            created_at: past,
+            updated_at: past,
+            ..Record::default()
+        })
+        .await
+        .unwrap();
+        reg.save_session(&UploadSession {
+            id: id.into(),
+            object_id: format!("obj-{id}"),
+            key: format!("{id}.bin"),
+            bucket: String::new(),
+            provider: provider.into(),
+            upload_id: format!("upload-{id}"),
+            part_size: 1024,
+            total_size: 0,
+            parts: Vec::new(),
+            expires_at: past + offset,
+            created_at: past,
+            status: SessionState::Active,
+        })
+        .await
+        .unwrap();
+    }
+    let sweeper = Sweeper::new(
+        Arc::clone(&client),
+        SweeperConfig {
+            multipart_stale_ttl: Duration::from_millis(1),
+            aborted_ttl: None,
+            pending_ttl: None,
+            batch_size: 1,
+            ..SweeperConfig::default()
+        },
+    );
+    let cancel = CancellationToken::new();
+    let res = sweeper.run_once(&cancel).await.unwrap();
+    assert_eq!(res.sessions_aborted, 1);
+    assert_eq!(
+        reg.get_session("local-session").await.unwrap_err().kind,
+        Kind::SessionNotFound
+    );
+    let foreign = reg.get_session("foreign-session").await.unwrap();
+    assert_eq!(foreign.status, SessionState::Active);
+}

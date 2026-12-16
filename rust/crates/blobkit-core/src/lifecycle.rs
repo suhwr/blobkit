@@ -40,6 +40,8 @@ pub struct SweeperConfig {
     pub multipart_stale_ttl: Duration,
     /// Retention period before stale `Aborted` records are purged. `None` disables cleanup.
     pub aborted_ttl: Option<Duration>,
+    /// Maximum age of orphaned `Pending` upload records before purging. `None` disables.
+    pub pending_ttl: Option<Duration>,
     pub batch_size: usize,
     pub max_batches: usize,
     /// Optional provider allowlist; when empty, automatically scopes to `client.registered_providers()`.
@@ -56,6 +58,7 @@ impl Default for SweeperConfig {
             soft_delete_ttl: Some(Duration::from_secs(30 * 24 * 3600)),
             multipart_stale_ttl: Duration::from_secs(24 * 3600),
             aborted_ttl: Some(Duration::from_secs(24 * 3600)),
+            pending_ttl: Some(Duration::from_secs(24 * 3600)),
             batch_size: 100,
             max_batches: 50,
             providers: Vec::new(),
@@ -72,7 +75,9 @@ pub struct SweepResult {
     pub expired_purged: usize,
     pub soft_delete_purged: usize,
     pub sessions_aborted: usize,
+    pub sessions_pruned: usize,
     pub aborted_purged: usize,
+    pub pending_purged: usize,
     pub duration: Duration,
     pub errors: Vec<String>,
 }
@@ -212,56 +217,92 @@ impl Sweeper {
             }
         }
 
-        // 3. Abort stale active multipart upload sessions older than `multipart_stale_ttl`
-        if let Some(reg) = self.client.registry() {
-            let session_cutoff = ChronoDuration::from_std(self.cfg.multipart_stale_ttl)
-                .map(|d| now - d)
-                .unwrap_or(now);
-            for _ in 0..self.cfg.max_batches {
-                if cancel.is_cancelled() {
-                    res.errors.push(Kind::Canceled.to_string());
+        // 3. Abort stale active multipart upload sessions (provider-scoped in store)
+        let session_cutoff = ChronoDuration::from_std(self.cfg.multipart_stale_ttl)
+            .map(|d| now - d)
+            .unwrap_or(now);
+        for _ in 0..self.cfg.max_batches {
+            if cancel.is_cancelled() {
+                res.errors.push(Kind::Canceled.to_string());
+                break;
+            }
+            let stale = match self
+                .client
+                .find_stale_sessions_for_providers(
+                    session_cutoff,
+                    &target_providers,
+                    !explicit_providers,
+                    self.cfg.batch_size,
+                )
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    res.errors.push(format!("find stale sessions: {e}"));
                     break;
                 }
-                let stale = match reg
-                    .find_stale_sessions(session_cutoff, self.cfg.batch_size)
-                    .await
-                {
-                    Ok(v) => v,
-                    Err(e) => {
-                        res.errors.push(format!("find stale sessions: {e}"));
-                        break;
+            };
+            if stale.is_empty() {
+                break;
+            }
+            let fetched = stale.len();
+            let mut aborted_in_batch = 0usize;
+            for sess in stale {
+                match self.client.abort_upload(&sess.id).await {
+                    Ok(()) => {
+                        res.sessions_aborted = res.sessions_aborted.saturating_add(1);
+                        aborted_in_batch = aborted_in_batch.saturating_add(1);
                     }
-                };
-                if stale.is_empty() {
-                    break;
+                    Err(e) => res.errors.push(format!("abort session {}: {e}", sess.id)),
                 }
-                let fetched = stale.len();
-                let mut aborted_in_batch = 0usize;
-                for sess in stale {
-                    if !target_providers.is_empty()
-                        && !sess.provider.is_empty()
-                        && !target_providers.iter().any(|p| p == &sess.provider)
-                    {
-                        continue;
-                    }
-                    match self.client.abort_upload(&sess.id).await {
-                        Ok(()) => {
-                            res.sessions_aborted = res.sessions_aborted.saturating_add(1);
-                            aborted_in_batch = aborted_in_batch.saturating_add(1);
-                        }
-                        Err(e) => res.errors.push(format!("abort session {}: {e}", sess.id)),
-                    }
-                }
-                if aborted_in_batch == 0 || fetched < self.cfg.batch_size {
-                    break;
-                }
+            }
+            if aborted_in_batch == 0 || fetched < self.cfg.batch_size {
+                break;
             }
         }
 
-        // 4. Purge stale Aborted upload records older than `aborted_ttl`
-        //    Includes empty-provider rows when no explicit provider list was configured,
-        //    and purges BOTH physical storage bytes and registry rows via `permanent_delete_batch`
-        //    (matching Go `lifecycle/sweeper.go:260-300`).
+        // 4. Prune committed/aborted session tombstones past their expiry window
+        for _ in 0..self.cfg.max_batches {
+            if cancel.is_cancelled() {
+                res.errors.push(Kind::Canceled.to_string());
+                break;
+            }
+            let terminal = match self
+                .client
+                .find_stale_terminal_sessions(session_cutoff, self.cfg.batch_size)
+                .await
+            {
+                Ok(v) => v,
+                Err(e) => {
+                    res.errors.push(format!("find stale terminal sessions: {e}"));
+                    break;
+                }
+            };
+            if terminal.is_empty() {
+                break;
+            }
+            let fetched = terminal.len();
+            let mut pruned_in_batch = 0usize;
+            for sess in terminal {
+                match self.client.delete_upload_session(&sess.id).await {
+                    Ok(()) => {
+                        res.sessions_pruned = res.sessions_pruned.saturating_add(1);
+                        pruned_in_batch = pruned_in_batch.saturating_add(1);
+                    }
+                    Err(e) if e.is(Kind::SessionNotFound) => {
+                        res.sessions_pruned = res.sessions_pruned.saturating_add(1);
+                        pruned_in_batch = pruned_in_batch.saturating_add(1);
+                    }
+                    Err(e) => res.errors.push(format!("prune session {}: {e}", sess.id)),
+                }
+            }
+            if pruned_in_batch == 0 || fetched < self.cfg.batch_size {
+                break;
+            }
+        }
+
+        // 5. Purge stale unlocked Aborted upload records older than `aborted_ttl`.
+        // The finder excludes locked rows before applying the batch limit to avoid starvation.
         if let Some(ttl) = self.cfg.aborted_ttl
             && !ttl.is_zero()
             && let Ok(cttl) = ChronoDuration::from_std(ttl)
@@ -292,14 +333,7 @@ impl Sweeper {
                     break;
                 }
                 let fetched = aborted.len();
-                let ids: Vec<String> = aborted
-                    .into_iter()
-                    .filter(|r| !r.is_locked(now))
-                    .map(|r| r.object_id)
-                    .collect();
-                if ids.is_empty() {
-                    break;
-                }
+                let ids: Vec<String> = aborted.into_iter().map(|r| r.object_id).collect();
                 let outcome = self.client.permanent_delete_batch(&ids).await;
                 res.aborted_purged = res.aborted_purged.saturating_add(outcome.deleted.len());
                 if let Some(e) = outcome.error {
@@ -311,6 +345,48 @@ impl Sweeper {
             }
         }
 
+        // 6. Purge stale unlocked orphaned Pending upload records older than `pending_ttl`.
+        if let Some(ttl) = self.cfg.pending_ttl
+            && !ttl.is_zero()
+            && let Ok(cttl) = ChronoDuration::from_std(ttl)
+        {
+            let cutoff = now - cttl;
+            for _ in 0..self.cfg.max_batches {
+                if cancel.is_cancelled() {
+                    res.errors.push(Kind::Canceled.to_string());
+                    break;
+                }
+                let pending = match self
+                    .client
+                    .find_stale_pending_for_providers(
+                        cutoff,
+                        &target_providers,
+                        !explicit_providers,
+                        self.cfg.batch_size,
+                    )
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(e) => {
+                        res.errors.push(format!("find stale pending: {e}"));
+                        break;
+                    }
+                };
+                if pending.is_empty() {
+                    break;
+                }
+                let fetched = pending.len();
+                let ids: Vec<String> = pending.into_iter().map(|r| r.object_id).collect();
+                let outcome = self.client.permanent_delete_batch(&ids).await;
+                res.pending_purged = res.pending_purged.saturating_add(outcome.deleted.len());
+                if let Some(e) = outcome.error {
+                    res.errors.push(format!("purge pending batch: {e}"));
+                }
+                if outcome.deleted.is_empty() || fetched < self.cfg.batch_size {
+                    break;
+                }
+            }
+        }
         res.duration = start.elapsed();
         Ok(res)
     }

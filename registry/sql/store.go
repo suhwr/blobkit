@@ -17,19 +17,20 @@ type Store struct {
 	db      *sql.DB
 	dialect Dialect
 
-	qSave                string
-	qGetByID             string
-	qGetByKey            string
-	qUpdateStatusDeleted string
-	qUpdateStatusOther   string
-	qUpdateMetadata      string
-	qUpdateFilename      string
-	qHardDelete          string
-	qFindCommittedAfter  string
-	qSaveSession         string
-	qGetSession          string
-	qDeleteSession       string
-	qFindStaleSessions   string
+	qSave                      string
+	qGetByID                   string
+	qGetByKey                  string
+	qUpdateStatusDeleted       string
+	qUpdateStatusOther         string
+	qUpdateMetadata            string
+	qUpdateFilename            string
+	qHardDelete                string
+	qFindCommittedAfter        string
+	qSaveSession               string
+	qGetSession                string
+	qDeleteSession             string
+	qFindStaleSessions         string
+	qFindStaleTerminalSessions string
 }
 
 // Option configures Store settings.
@@ -138,7 +139,7 @@ func (s *Store) initQueries() {
 		recordSelectColumns, s.dialect.Placeholder(1))
 	s.qUpdateStatusDeleted = fmt.Sprintf(`UPDATE blobkit_records SET status = %s, updated_at = %s, deleted_at = %s WHERE object_id = %s;`,
 		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3), s.dialect.Placeholder(4))
-	s.qUpdateStatusOther = fmt.Sprintf(`UPDATE blobkit_records SET status = %s, updated_at = %s WHERE object_id = %s;`,
+	s.qUpdateStatusOther = fmt.Sprintf(`UPDATE blobkit_records SET status = %s, updated_at = %s, deleted_at = NULL WHERE object_id = %s;`,
 		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3))
 	s.qUpdateMetadata = fmt.Sprintf(`UPDATE blobkit_records SET metadata = %s, updated_at = %s WHERE object_id = %s;`,
 		s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3))
@@ -166,6 +167,13 @@ func (s *Store) initQueries() {
 	WHERE status = %s AND expires_at <= %s
 	ORDER BY expires_at ASC
 	LIMIT %s;`, s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3))
+	s.qFindStaleTerminalSessions = fmt.Sprintf(`SELECT
+		session_id, object_id, storage_key, bucket, provider, upload_id,
+		part_size, total_size, status, parts, expires_at, created_at
+	FROM blobkit_sessions
+	WHERE status IN (%s, %s) AND expires_at <= %s
+	ORDER BY expires_at ASC
+	LIMIT %s;`, s.dialect.Placeholder(1), s.dialect.Placeholder(2), s.dialect.Placeholder(3), s.dialect.Placeholder(4))
 }
 
 func encodeMetadataJSON(metadata map[string]string) (string, error) {
@@ -884,18 +892,75 @@ func (s *Store) DeleteSession(ctx context.Context, sessionID string) error {
 	return nil
 }
 
+// FindStaleSessionsForProviders returns stale active sessions scoped to providers.
+// When providers is empty all providers are included; otherwise only listed providers
+// (plus empty-provider sessions when includeEmptyProvider is true) are returned.
+func (s *Store) FindStaleSessionsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]blobkit.UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	args := []any{string(blobkit.SessionActive), before}
+	argIdx := 3
+	where := fmt.Sprintf("status = %s AND expires_at <= %s", s.dialect.Placeholder(1), s.dialect.Placeholder(2))
+	if len(providers) > 0 {
+		placeholders := make([]string, 0, len(providers)+1)
+		for _, p := range providers {
+			placeholders = append(placeholders, s.dialect.Placeholder(argIdx))
+			args = append(args, p)
+			argIdx++
+		}
+		if includeEmptyProvider {
+			placeholders = append(placeholders, s.dialect.Placeholder(argIdx))
+			args = append(args, "")
+			argIdx++
+		}
+		where += fmt.Sprintf(" AND provider IN (%s)", strings.Join(placeholders, ", "))
+	}
+	query := fmt.Sprintf(`SELECT
+		session_id, object_id, storage_key, bucket, provider, upload_id,
+		part_size, total_size, status, parts, expires_at, created_at
+	FROM blobkit_sessions
+	WHERE %s
+	ORDER BY expires_at ASC
+	LIMIT %s;`, where, s.dialect.Placeholder(argIdx))
+	args = append(args, limit)
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("sql find stale sessions: %w", err)
+	}
+	defer rows.Close()
+	return scanSessions(rows)
+}
+
+// FindStaleTerminalSessions returns committed/aborted session tombstones whose
+// expiry is on or before cutoff.
+func (s *Store) FindStaleTerminalSessions(ctx context.Context, before time.Time, limit int) ([]blobkit.UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	rows, err := s.db.QueryContext(ctx, s.qFindStaleTerminalSessions,
+		string(blobkit.SessionCommitted), string(blobkit.SessionAborted), before, limit)
+	if err != nil {
+		return nil, fmt.Errorf("sql find stale terminal sessions: %w", err)
+	}
+	defer rows.Close()
+	return scanSessions(rows)
+}
+
 // FindStaleSessions returns active sessions whose ExpiresAt is on or before cutoff.
 func (s *Store) FindStaleSessions(ctx context.Context, before time.Time, limit int) ([]blobkit.UploadSession, error) {
 	if limit <= 0 {
 		limit = 100
 	}
-
 	rows, err := s.db.QueryContext(ctx, s.qFindStaleSessions, string(blobkit.SessionActive), before, limit)
 	if err != nil {
 		return nil, fmt.Errorf("sql find stale sessions: %w", err)
 	}
 	defer rows.Close()
+	return scanSessions(rows)
+}
 
+func scanSessions(rows *sql.Rows) ([]blobkit.UploadSession, error) {
 	var results []blobkit.UploadSession
 	for rows.Next() {
 		var (
@@ -926,7 +991,6 @@ func (s *Store) FindStaleSessions(ctx context.Context, before time.Time, limit i
 		}
 		results = append(results, sess)
 	}
-
 	return results, rows.Err()
 }
 

@@ -65,7 +65,7 @@ impl Client {
             Err(e) if is_not_found(&e) => {}
             Err(e) => return Err(e),
         }
-        for st in [LifecycleState::Deleted, LifecycleState::Aborted] {
+        for st in [LifecycleState::Deleted, LifecycleState::Aborted, LifecycleState::Pending] {
             let rows = reg
                 .find(&Filter {
                     key: target.to_owned(),
@@ -446,14 +446,6 @@ impl Client {
         let mut by_driver: BTreeMap<String, (std::sync::Arc<dyn crate::driver::Driver>, Vec<Record>)> =
             BTreeMap::new();
         for rec in records {
-            // Never purge in-flight Pending records (Go `blobkit.go:1819`).
-            if rec.status == LifecycleState::Pending {
-                errors.push(format!(
-                    "{}: cannot permanently delete pending upload",
-                    rec.object_id
-                ));
-                continue;
-            }
             if rec.is_locked(now) {
                 errors.push(format!("{}: {}", rec.object_id, Kind::ObjectLocked));
                 continue;

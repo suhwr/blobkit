@@ -1504,8 +1504,9 @@ sweeper, err := lifecycle.NewSweeper(client, lifecycle.SweeperConfig{
     Interval:          1 * time.Hour,
     SoftDeleteTTL:     30 * 24 * time.Hour, // Permanently purge trash after 30 days
     MultipartStaleTTL: 12 * time.Hour,      // Abort abandoned uploads after 12 hours
+    AbortedTTL:        24 * time.Hour,      // Purge aborted upload records after 24 hours
+    PendingTTL:        24 * time.Hour,      // Purge orphaned pending records after 24 hours
     BatchSize:         200,
-    DryRun:            false,
 })
 if err != nil {
     log.Fatal(err)

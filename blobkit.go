@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -180,6 +181,7 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 
 	// 1. Assign or generate canonical logical ObjectID (UUIDv7)
 	objID := opts.ID
+	var previousRecord *Record
 	if objID == "" {
 		// New upload: auto-generate candidate ID with collision retry loop
 		for attempt := 0; attempt < 5; attempt++ {
@@ -207,6 +209,7 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 			if existing.RetentionUntil != nil && existing.RetentionUntil.After(time.Now().UTC()) {
 				return nil, WrapError("put_overwrite", existing.Key, existing.Provider, ErrObjectLocked)
 			}
+			previousRecord = existing
 		}
 	}
 
@@ -270,6 +273,9 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 			} else if opts.ID != existingByKey.ObjectID {
 				return nil, WrapError("put_collision", storageKey, existingByKey.Provider, fmt.Errorf("key %q already belongs to object %q", storageKey, existingByKey.ObjectID))
 			}
+			if previousRecord == nil {
+				previousRecord = existingByKey
+			}
 		}
 	}
 
@@ -307,8 +313,13 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		CreatedAt:        time.Now().UTC(),
 	}
 
-	// 6. Record initial pending state in database registry if enabled
-	if c.registry != nil {
+	// 6. Record initial pending state in database registry if enabled.
+	// For an overwrite of an existing committed object, keep the old committed record intact
+	// until the new upload succeeds so a failed overwrite never downgrades it to an aborted zombie.
+	registryMutated := false
+	preserveExisting := previousRecord != nil && previousRecord.Status == StateCommitted
+	if c.registry != nil && !preserveExisting {
+		registryMutated = true
 		rec := &Record{
 			ObjectID:         obj.ID,
 			Namespace:        obj.Namespace,
@@ -339,7 +350,11 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 	savedObj, uploadErr := driver.Put(ctx, obj, uploadStream, opts)
 	if uploadErr != nil {
 		c.router.ReportFailure(driver.Name(), uploadErr)
-		c.abortRegistry(ctx, obj.ID)
+		if registryMutated {
+			c.rollbackRegistry(ctx, obj.ID, previousRecord)
+		} else {
+			c.evictCache(obj.ID)
+		}
 		return nil, uploadErr
 	}
 	c.router.ReportSuccess(driver.Name())
@@ -351,7 +366,11 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		_ = permanentDeleteDriverKey(cleanupCtx, driver, savedObj.Key)
-		c.abortRegistry(ctx, obj.ID)
+		if registryMutated {
+			c.rollbackRegistry(ctx, obj.ID, previousRecord)
+		} else {
+			c.evictCache(obj.ID)
+		}
 		return nil, WrapError("checksum_verify", savedObj.Key, driver.Name(), ErrChecksumMismatch)
 	}
 
@@ -400,7 +419,11 @@ func (c *Client) Put(ctx context.Context, r io.Reader, opts PutOptions) (savedOb
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			defer cancel()
 			_ = permanentDeleteDriverKey(cleanupCtx, driver, savedObj.Key)
-			c.abortRegistry(ctx, obj.ID)
+			if registryMutated {
+				c.rollbackRegistry(ctx, obj.ID, previousRecord)
+			} else {
+				c.evictCache(obj.ID)
+			}
 			return nil, WrapError("registry_save_committed", savedObj.Key, savedObj.Provider, err)
 		}
 	}
@@ -1290,6 +1313,9 @@ func (c *Client) PresignPut(ctx context.Context, opts PutOptions, presignOpts Pr
 
 	obj.Provider = driver.Name()
 
+	// Preserve any existing committed record so a failed presign does not turn it into an aborted zombie.
+	previousRecord := c.existingRecordSnapshot(ctx, objID, storageKey)
+
 	// Register pending record
 	if c.registry != nil {
 		rec := &Record{
@@ -1317,7 +1343,7 @@ func (c *Client) PresignPut(ctx context.Context, opts PutOptions, presignOpts Pr
 	presigned, err := driver.PresignPut(ctx, storageKey, presignOpts)
 	if err != nil {
 		c.router.ReportFailure(driver.Name(), err)
-		c.abortRegistry(ctx, obj.ID)
+		c.rollbackRegistry(ctx, obj.ID, previousRecord)
 		return nil, nil, err
 	}
 	c.router.ReportSuccess(driver.Name())
@@ -1486,7 +1512,7 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 
 		rec, err := c.registry.GetByID(ctx, cleanTarget)
 		if err == nil && rec != nil {
-			if rec.Status == StateCommitted || (allowDeleted && (rec.Status == StateDeleted || rec.Status == StateAborted)) {
+			if rec.Status == StateCommitted || (allowDeleted && (rec.Status == StateDeleted || rec.Status == StateAborted || rec.Status == StatePending)) {
 				return rec.Key, rec.Provider, nil
 			}
 			return "", "", WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound)
@@ -1494,14 +1520,14 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 
 		recByKey, errByKey := c.registry.GetByKey(ctx, cleanKey)
 		if errByKey == nil && recByKey != nil {
-			if recByKey.Status == StateCommitted || (allowDeleted && (recByKey.Status == StateDeleted || recByKey.Status == StateAborted)) {
+			if recByKey.Status == StateCommitted || (allowDeleted && (recByKey.Status == StateDeleted || recByKey.Status == StateAborted || recByKey.Status == StatePending)) {
 				return recByKey.Key, recByKey.Provider, nil
 			}
 			return "", "", WrapError("resolve_target", cleanKey, recByKey.Provider, ErrObjectNotFound)
 		}
 
 		if allowDeleted {
-			for _, st := range []LifecycleState{StateDeleted, StateAborted} {
+			for _, st := range []LifecycleState{StateDeleted, StateAborted, StatePending} {
 				recs, _ := c.registry.Find(ctx, Filter{ObjectID: cleanTarget, Status: st})
 				if len(recs) > 0 {
 					return recs[0].Key, recs[0].Provider, nil
@@ -1525,13 +1551,52 @@ func (c *Client) resolveTargetWithDeleted(ctx context.Context, target string, al
 	return cleanKey, "", nil
 }
 
+func (c *Client) existingRecordSnapshot(ctx context.Context, id, key string) *Record {
+	if c.registry == nil {
+		return nil
+	}
+	if id != "" {
+		if rec, err := c.registry.GetByID(ctx, id); err == nil && rec != nil {
+			return rec
+		}
+	}
+	if key != "" {
+		if rec, err := c.registry.GetByKey(ctx, key); err == nil && rec != nil {
+			return rec
+		}
+	}
+	return nil
+}
+
+// abortRegistry marks a pending record as aborted. It never downgrades an already-committed
+// object to aborted, preventing stale-session sweeps from deleting live objects.
 func (c *Client) abortRegistry(ctx context.Context, objectID string) {
 	if c.registry != nil && objectID != "" {
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
+		if rec, err := c.registry.GetByID(cleanupCtx, objectID); err == nil && rec != nil && rec.Status != StatePending {
+			c.evictCache(objectID)
+			return
+		}
 		_ = c.registry.UpdateStatus(cleanupCtx, objectID, StateAborted)
 		c.evictCache(objectID)
 	}
+}
+
+func (c *Client) rollbackRegistry(ctx context.Context, objectID string, previous *Record) {
+	if c.registry == nil || objectID == "" {
+		return
+	}
+	if previous == nil {
+		c.abortRegistry(ctx, objectID)
+		return
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := c.registry.Save(cleanupCtx, previous); err != nil {
+		_ = c.registry.UpdateStatus(cleanupCtx, objectID, StateAborted)
+	}
+	c.evictCache(objectID)
 }
 
 // SoftDelete marks an object as deleted in the registry, hiding it from standard Get/Head
@@ -1715,7 +1780,7 @@ func (c *Client) findRecordIncludingDeleted(ctx context.Context, target, key str
 	if rec != nil {
 		return rec
 	}
-	for _, st := range []LifecycleState{StateDeleted, StateAborted} {
+	for _, st := range []LifecycleState{StateDeleted, StateAborted, StatePending} {
 		recs, _ := c.registry.Find(ctx, Filter{ObjectID: cleanTarget, Status: st, Limit: 1})
 		if len(recs) > 0 {
 			return &recs[0]
@@ -1816,7 +1881,7 @@ func (c *Client) PermanentDeleteBatch(ctx context.Context, targets []string) ([]
 				}
 			}
 
-			if rec.Status != StateCommitted && rec.Status != StateDeleted && rec.Status != StateAborted {
+			if rec.Status != StateCommitted && rec.Status != StateDeleted && rec.Status != StateAborted && rec.Status != StatePending {
 				errs = append(errs, WrapError("resolve_target", cleanTarget, rec.Provider, ErrObjectNotFound))
 				continue
 			}
@@ -2122,6 +2187,7 @@ func (c *Client) InitiateResumableUpload(ctx context.Context, opts PutOptions, p
 		Status:    SessionActive,
 	}
 
+	previousRecord := c.existingRecordSnapshot(ctx, objID, storageKey)
 	if c.registry != nil {
 		rec := &Record{
 			ObjectID:         obj.ID,
@@ -2148,6 +2214,7 @@ func (c *Client) InitiateResumableUpload(ctx context.Context, opts PutOptions, p
 
 	if err = c.saveSession(ctx, session); err != nil {
 		_ = driver.AbortMultipart(ctx, storageKey, uploadID)
+		c.rollbackRegistry(ctx, obj.ID, previousRecord)
 		return nil, WrapError("save_session", sessionID, "", err)
 	}
 
@@ -2402,7 +2469,12 @@ func (c *Client) CommitResumableUpload(ctx context.Context, sessionID string) (*
 	}
 
 	session.Status = SessionCommitted
-	_ = c.saveSession(ctx, session)
+	if sErr := c.saveSession(ctx, session); sErr != nil {
+		err = fmt.Errorf("storage completed but session state commit failed: %w", sErr)
+		c.evictCache(completedObj.ID, completedObj.Key)
+		c.sessionLocks.Delete(sessionID)
+		return nil, err
+	}
 
 	c.evictCache(completedObj.ID, completedObj.Key)
 
@@ -2420,9 +2492,23 @@ func (c *Client) AbortResumableUpload(ctx context.Context, sessionID string) err
 		c.observer.OnOperationEnd(ctx, OpMultipart, sessionID, time.Since(start), err)
 	}()
 
+	sessLock := c.getSessionLock(sessionID)
+	sessLock.Lock()
+	defer func() {
+		sessLock.Unlock()
+		c.sessionLocks.Delete(sessionID)
+	}()
 	session, gErr := c.getSession(ctx, sessionID)
 	if gErr != nil {
 		err = gErr
+		return err
+	}
+	if session.Status == SessionCommitted {
+		err = fmt.Errorf("%w: cannot abort committed session", ErrSessionExpired)
+		return err
+	}
+	if session.Status != SessionActive {
+		err = fmt.Errorf("%w: session status is %s", ErrSessionExpired, session.Status)
 		return err
 	}
 
@@ -2440,10 +2526,9 @@ func (c *Client) AbortResumableUpload(ctx context.Context, sessionID string) err
 		abortErrs = append(abortErrs, rErr)
 	}
 
-	session.Status = SessionAborted
-	if sErr := c.saveSession(ctx, session); sErr != nil {
-		abortErrs = append(abortErrs, sErr)
-	}
+	// Delete the session without saving an intermediate aborted row. If deletion fails, the
+	// session remains active so a later sweep/manual retry can clean it instead of leaking an
+	// unreachable aborted row.
 	if dErr := c.deleteSession(ctx, sessionID); dErr != nil {
 		abortErrs = append(abortErrs, dErr)
 	}
@@ -2451,8 +2536,6 @@ func (c *Client) AbortResumableUpload(ctx context.Context, sessionID string) err
 	if c.registry != nil {
 		c.abortRegistry(ctx, session.ObjectID)
 	}
-
-	c.sessionLocks.Delete(sessionID)
 
 	if len(abortErrs) > 0 {
 		err = errors.Join(abortErrs...)
@@ -2465,6 +2548,103 @@ func (c *Client) AbortResumableUpload(ctx context.Context, sessionID string) err
 // FindStaleSessions returns active sessions that have passed their expiration timestamp.
 func (c *Client) FindStaleSessions(ctx context.Context, before time.Time, limit int) ([]UploadSession, error) {
 	return c.findStaleSessions(ctx, before, limit)
+}
+
+// FindStaleSessionsForProviders returns stale active sessions scoped to providers so
+// multi-service deployments sharing one registry do not starve each other's sessions.
+func (c *Client) FindStaleSessionsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if c.registry == nil {
+		return c.findStaleSessionsLocal(before, providers, includeEmptyProvider, limit, false)
+	}
+	if scoped, ok := c.registry.(ScopedSessionStore); ok {
+		return scoped.FindStaleSessionsForProviders(ctx, before, providers, includeEmptyProvider, limit)
+	}
+	sessions, err := c.registry.FindStaleSessions(ctx, before, limit)
+	if err != nil {
+		return nil, err
+	}
+	return filterStaleSessions(sessions, providers, includeEmptyProvider, limit), nil
+}
+
+// FindStaleTerminalSessions returns committed/aborted session tombstones whose expiry
+// is on or before before, eligible for cleanup.
+func (c *Client) FindStaleTerminalSessions(ctx context.Context, before time.Time, limit int) ([]UploadSession, error) {
+	if limit <= 0 {
+		limit = 100
+	}
+	if c.registry == nil {
+		return c.findStaleSessionsLocal(before, nil, true, limit, true)
+	}
+	if store, ok := c.registry.(TerminalSessionStore); ok {
+		return store.FindStaleTerminalSessions(ctx, before, limit)
+	}
+	return nil, nil
+}
+
+// DeleteUploadSession removes a persisted upload-session row.
+func (c *Client) DeleteUploadSession(ctx context.Context, sessionID string) error {
+	err := c.deleteSession(ctx, sessionID)
+	c.sessionLocks.Delete(sessionID)
+	return err
+}
+
+func filterStaleSessions(sessions []UploadSession, providers []string, includeEmptyProvider bool, limit int) []UploadSession {
+	var allowed map[string]struct{}
+	if len(providers) > 0 {
+		allowed = make(map[string]struct{}, len(providers)+1)
+		for _, p := range providers {
+			allowed[p] = struct{}{}
+		}
+		if includeEmptyProvider {
+			allowed[""] = struct{}{}
+		}
+	}
+	res := make([]UploadSession, 0, len(sessions))
+	for _, sess := range sessions {
+		if allowed != nil {
+			if _, ok := allowed[sess.Provider]; !ok {
+				continue
+			}
+		}
+		res = append(res, sess)
+		if len(res) >= limit {
+			break
+		}
+	}
+	return res
+}
+
+func (c *Client) findStaleSessionsLocal(before time.Time, providers []string, includeEmptyProvider bool, limit int, terminal bool) ([]UploadSession, error) {
+	c.sessionsMu.RLock()
+	var all []UploadSession
+	for _, s := range c.sessions {
+		if terminal {
+			if s.Status != SessionCommitted && s.Status != SessionAborted {
+				continue
+			}
+		} else if s.Status != SessionActive {
+			continue
+		}
+		if s.ExpiresAt.IsZero() || s.ExpiresAt.After(before) {
+			continue
+		}
+		cp := *s
+		cp.Parts = make([]CompletedPart, len(s.Parts))
+		copy(cp.Parts, s.Parts)
+		all = append(all, cp)
+	}
+	c.sessionsMu.RUnlock()
+	sort.Slice(all, func(i, j int) bool { return all[i].ExpiresAt.Before(all[j].ExpiresAt) })
+	if terminal {
+		if len(all) > limit {
+			all = all[:limit]
+		}
+		return all, nil
+	}
+	return filterStaleSessions(all, providers, includeEmptyProvider, limit), nil
 }
 
 // FindExpiredObjects returns records whose scheduled expiration has elapsed.
@@ -2603,12 +2783,63 @@ func (c *Client) FindStaleAbortedObjectsForProviders(ctx context.Context, before
 		Status:        StateAborted,
 		Providers:     queryProviders,
 		UpdatedBefore: &before,
+		ExcludeLocked: true,
 		Limit:         limit,
 	})
 	if err != nil {
 		return nil, err
 	}
 
+	res := make([]Record, 0, len(records))
+	for _, r := range records {
+		if allowed != nil {
+			if _, ok := allowed[r.Provider]; !ok {
+				continue
+			}
+		}
+		if !r.UpdatedAt.After(before) {
+			res = append(res, r)
+			if len(res) >= limit {
+				break
+			}
+		}
+	}
+	return res, nil
+}
+
+// FindStalePendingObjectsForProviders returns stale pending upload records older than before,
+// optionally scoped to providers (plus empty-provider records when includeEmptyProvider is true).
+func (c *Client) FindStalePendingObjectsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]Record, error) {
+	if c.registry == nil {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	var queryProviders []string
+	var allowed map[string]struct{}
+	if len(providers) > 0 {
+		queryProviders = make([]string, 0, len(providers)+1)
+		allowed = make(map[string]struct{}, len(providers)+1)
+		for _, p := range providers {
+			queryProviders = append(queryProviders, p)
+			allowed[p] = struct{}{}
+		}
+		if includeEmptyProvider {
+			queryProviders = append(queryProviders, "")
+			allowed[""] = struct{}{}
+		}
+	}
+	records, err := c.registry.Find(ctx, Filter{
+		Status:        StatePending,
+		Providers:     queryProviders,
+		UpdatedBefore: &before,
+		ExcludeLocked: true,
+		Limit:         limit,
+	})
+	if err != nil {
+		return nil, err
+	}
 	res := make([]Record, 0, len(records))
 	for _, r := range records {
 		if allowed != nil {
@@ -2656,7 +2887,6 @@ func (c *Client) getSession(ctx context.Context, sessionID string) (*UploadSessi
 }
 
 func (c *Client) deleteSession(ctx context.Context, sessionID string) error {
-	c.sessionLocks.Delete(sessionID)
 	if c.registry != nil {
 		return c.registry.DeleteSession(ctx, sessionID)
 	}

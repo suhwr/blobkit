@@ -29,9 +29,15 @@ use crate::types::ExpectedSize;
 /// If the upload future is dropped/cancelled mid-flight before [`PendingPutGuard::disarm`] is
 /// called after Phase 2 commit, `Drop` spawns an asynchronous cleanup task that deletes any
 /// leaked physical blob, marks the `Pending` registry row `Aborted`, and evicts cache entries.
+struct PutRegistryRollback {
+    mutated: bool,
+    previous_record: Option<Record>,
+}
+
 struct PendingPutGuard {
     armed: bool,
     preexisted: bool,
+    rollback: PutRegistryRollback,
     driver: Arc<dyn Driver>,
     registry: Option<Arc<dyn MetadataStore>>,
     cache: Option<Arc<EpochFencedCache>>,
@@ -55,10 +61,12 @@ impl PendingPutGuard {
         object_id: String,
         key: String,
         preexisted: bool,
+        rollback: PutRegistryRollback,
     ) -> Self {
         Self {
             armed: true,
             preexisted,
+            rollback,
             driver,
             registry,
             cache,
@@ -66,41 +74,48 @@ impl PendingPutGuard {
             key,
         }
     }
-
     fn disarm(&mut self) {
         self.armed = false;
     }
-
-    /// Rollback after a failed `driver.put` (only aborts registry if key preexisted; never
-    /// destroys a pre-existing blob on failed overwrite, matching Go `blobkit.go:343-346`).
+    /// Rollback after a failed `driver.put`. Never destroys a pre-existing blob on failed overwrite.
     async fn rollback_driver_error(&mut self) {
         self.armed = false;
         if !self.preexisted {
             permanent_delete_key(&self.driver, &self.key).await;
         }
-        if let Some(reg) = &self.registry {
-            let _ = reg
-                .update_status(&self.object_id, LifecycleState::Aborted)
-                .await;
-        }
+        self.rollback_registry().await;
         if let Some(cache) = &self.cache {
             cache.evict(&[&self.object_id, &self.key]);
         }
     }
-
     /// Rollback after `driver.put` succeeded (e.g. checksum/integrity/commit failure).
     async fn rollback_now(&mut self) {
         self.armed = false;
         if !self.preexisted {
             permanent_delete_key(&self.driver, &self.key).await;
         }
-        if let Some(reg) = &self.registry {
+        self.rollback_registry().await;
+        if let Some(cache) = &self.cache {
+            cache.evict(&[&self.object_id, &self.key]);
+        }
+    }
+    async fn rollback_registry(&mut self) {
+        if !self.rollback.mutated {
+            return;
+        }
+        let Some(reg) = &self.registry else {
+            return;
+        };
+        if let Some(previous) = self.rollback.previous_record.take() {
+            if reg.save(&previous).await.is_err() {
+                let _ = reg
+                    .update_status(&self.object_id, LifecycleState::Aborted)
+                    .await;
+            }
+        } else {
             let _ = reg
                 .update_status(&self.object_id, LifecycleState::Aborted)
                 .await;
-        }
-        if let Some(cache) = &self.cache {
-            cache.evict(&[&self.object_id, &self.key]);
         }
     }
 }
@@ -116,6 +131,8 @@ impl Drop for PendingPutGuard {
         let object_id = std::mem::take(&mut self.object_id);
         let key = std::mem::take(&mut self.key);
         let preexisted = self.preexisted;
+        let registry_mutated = self.rollback.mutated;
+        let previous_record = self.rollback.previous_record.take();
         if let Some(c) = &cache {
             c.evict(&[&object_id, &key]);
         }
@@ -124,8 +141,14 @@ impl Drop for PendingPutGuard {
                 if !preexisted {
                     permanent_delete_key(&driver, &key).await;
                 }
-                if let Some(reg) = registry {
-                    let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                if registry_mutated && let Some(reg) = registry {
+                    if let Some(previous) = previous_record {
+                        if reg.save(&previous).await.is_err() {
+                            let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                        }
+                    } else {
+                        let _ = reg.update_status(&object_id, LifecycleState::Aborted).await;
+                    }
                 }
                 if let Some(c) = cache {
                     c.evict(&[&object_id, &key]);
@@ -270,6 +293,7 @@ impl Client {
         //    checking overwrite locks & key-ownership collisions (Go `blobkit.go:203-277`).
         let now = Utc::now();
         let mut preexisted = false;
+        let mut previous_record: Option<Record> = None;
         let explicit_id = !opts.id.trim().is_empty();
         let mut object_id = if explicit_id {
             opts.id.trim().to_owned()
@@ -285,6 +309,7 @@ impl Client {
                     if existing.is_locked(now) {
                         return Err(Kind::ObjectLocked.into());
                     }
+                    previous_record = Some(existing);
                     preexisted = true;
                 }
                 Err(e) if is_not_found(&e) => {}
@@ -326,7 +351,10 @@ impl Client {
                         ));
                     }
                     if !explicit_id {
-                        object_id = existing_by_key.object_id;
+                        object_id = existing_by_key.object_id.clone();
+                    }
+                    if previous_record.is_none() {
+                        previous_record = Some(existing_by_key);
                     }
                     preexisted = true;
                 }
@@ -346,8 +374,16 @@ impl Client {
 
         let visibility = opts.visibility.unwrap_or(self.default_visibility);
 
-        // 7. Phase 1 of 2-phase commit: persist Pending record in registry
-        if let Some(reg) = &self.registry {
+        // 7. Phase 1 of 2-phase commit: persist Pending record in registry.
+        // For overwriting an existing committed object, keep the old record intact until the new
+        // upload succeeds so rollback never downgrades a live object into an aborted zombie.
+        let preserve_existing = previous_record
+            .as_ref()
+            .is_some_and(|r| r.status == LifecycleState::Committed);
+        let mut registry_mutated = false;
+        if let Some(reg) = &self.registry
+            && !preserve_existing
+        {
             let pending = Record {
                 object_id: object_id.clone(),
                 namespace: opts.namespace.clone(),
@@ -372,6 +408,7 @@ impl Client {
                 deleted_at: None,
             };
             reg.save(&pending).await?;
+            registry_mutated = true;
         }
 
         // Arm RAII rollback guard immediately so future cancellation/drop always cleans up.
@@ -382,6 +419,10 @@ impl Client {
             object_id.clone(),
             vkey.as_str().to_owned(),
             preexisted,
+            PutRegistryRollback {
+                mutated: registry_mutated,
+                previous_record,
+            },
         );
 
         // 8. Wrap stream in single-pass InspectingBody (exact size + max size + SHA-256 + checksum)
