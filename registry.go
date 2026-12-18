@@ -214,6 +214,19 @@ type ScopedLifecycleStore interface {
 	FindExpiredByProviders(ctx context.Context, before time.Time, providers []string, limit int) ([]Record, error)
 }
 
+// ScopedSessionStore is an optional MetadataStore extension enabling provider-scoped
+// stale upload-session queries so multi-service deployments sharing one registry do not
+// starve sessions owned by other services.
+type ScopedSessionStore interface {
+	FindStaleSessionsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]UploadSession, error)
+}
+
+// TerminalSessionStore is an optional MetadataStore extension supporting cleanup of
+// completed/aborted upload-session tombstones after their retention window.
+type TerminalSessionStore interface {
+	FindStaleTerminalSessions(ctx context.Context, before time.Time, limit int) ([]UploadSession, error)
+}
+
 // BatchLookupStore is an optional MetadataStore extension enabling single-round-trip
 // batch lookups and guarded batch hard deletes.
 type BatchLookupStore interface {

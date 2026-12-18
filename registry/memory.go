@@ -233,10 +233,12 @@ func (s *MemoryStore) UpdateStatus(ctx context.Context, objectID string, status 
 	}
 
 	rec.Status = status
-	rec.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	rec.UpdatedAt = now
 	if status == blobkit.StateDeleted {
-		now := time.Now().UTC()
 		rec.DeletedAt = &now
+	} else {
+		rec.DeletedAt = nil
 	}
 	s.records[objectID] = rec
 	return nil
@@ -557,24 +559,80 @@ func (s *MemoryStore) DeleteSession(ctx context.Context, sessionID string) error
 }
 
 func (s *MemoryStore) FindStaleSessions(ctx context.Context, before time.Time, limit int) ([]UploadSession, error) {
+	return s.FindStaleSessionsForProviders(ctx, before, nil, true, limit)
+}
+
+// FindStaleSessionsForProviders returns stale active sessions scoped to providers.
+// When providers is empty all providers are included; otherwise only listed providers
+// (plus empty-provider sessions when includeEmptyProvider is true) are returned.
+func (s *MemoryStore) FindStaleSessionsForProviders(ctx context.Context, before time.Time, providers []string, includeEmptyProvider bool, limit int) ([]UploadSession, error) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	if limit <= 0 || limit > 1000 {
 		limit = 100
 	}
+	var allowed map[string]struct{}
+	if len(providers) > 0 {
+		allowed = make(map[string]struct{}, len(providers)+1)
+		for _, p := range providers {
+			allowed[p] = struct{}{}
+		}
+		if includeEmptyProvider {
+			allowed[""] = struct{}{}
+		}
+	}
 
 	var stale []UploadSession
 	for _, sess := range s.sessions {
-		if sess.Status == blobkit.SessionActive && !sess.ExpiresAt.After(before) {
-			staleSess := sess
-			staleSess.Parts = cloneParts(sess.Parts)
-			stale = append(stale, staleSess)
-			if len(stale) >= limit {
-				break
+		if sess.Status != blobkit.SessionActive || sess.ExpiresAt.After(before) {
+			continue
+		}
+		if allowed != nil {
+			if _, ok := allowed[sess.Provider]; !ok {
+				continue
 			}
 		}
+		staleSess := sess
+		staleSess.Parts = cloneParts(sess.Parts)
+		stale = append(stale, staleSess)
+		if len(stale) >= limit {
+			break
+		}
 	}
+	sort.Slice(stale, func(i, j int) bool {
+		return stale[i].ExpiresAt.Before(stale[j].ExpiresAt)
+	})
+	return stale, nil
+}
+
+// FindStaleTerminalSessions returns committed/aborted session tombstones whose
+// expiry is on or before cutoff so they can be pruned safely.
+func (s *MemoryStore) FindStaleTerminalSessions(ctx context.Context, before time.Time, limit int) ([]UploadSession, error) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	if limit <= 0 || limit > 1000 {
+		limit = 100
+	}
+	var stale []UploadSession
+	for _, sess := range s.sessions {
+		if sess.Status != blobkit.SessionCommitted && sess.Status != blobkit.SessionAborted {
+			continue
+		}
+		if sess.ExpiresAt.After(before) {
+			continue
+		}
+		staleSess := sess
+		staleSess.Parts = cloneParts(sess.Parts)
+		stale = append(stale, staleSess)
+		if len(stale) >= limit {
+			break
+		}
+	}
+	sort.Slice(stale, func(i, j int) bool {
+		return stale[i].ExpiresAt.Before(stale[j].ExpiresAt)
+	})
 	return stale, nil
 }
 
